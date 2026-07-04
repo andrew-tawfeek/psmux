@@ -39,10 +39,24 @@ for review, higher risk / needs design knowledge); **NOTE** = documented behavio
 | 13 | `process::exit` skips `Drop` on shutdown | `server/mod.rs` (2686-2707 et al.) | Live-pane ConPTYs (`PsuedoCon::Drop`→`ClosePseudoConsole`) abandoned unless `kill_all_children_batch` ran first; any pane not in `app.windows` (in-flight/warm/transplant) isn't killed. | Med | **REC** — sweep all trees before exit. |
 | 14 | ConPTY forced via `expect()` | `win/psuedocon.rs` (52-55) | Unconditional process-wide panic if ConPTY missing (pre-Win10-1809). | Low | **REC** |
 
-## What was shipped in this branch
+## What was shipped in this branch — BUILT, TESTED, INSTALLED (2026-07-04)
 - #1 warm-spawn serialization (the leak's primary source)
 - #9 inverted TerminateProcess return
 - #10 prune_exited now sweeps the process tree on self-exit
+
+Validation against the fixed release build:
+- `tests/repro_warm_server_leak.ps1`: warm servers stayed **bounded at 1** across
+  4/8/12 rapid create-kill cycles (previously accumulated to 18+); baseline
+  restored after kill-server. **3/3 pass.**
+- `tests/test_issue120_warm_server_leak.ps1`: **3/3 pass** (kill-server reaps
+  `__warm__`; only a harmless leftover `.sid` metadata nit).
+- `tests/test_kill_tree.ps1`: **4/4 pass** (kill-pane/window/session reap subtrees).
+
+Installed the fixed binaries (6,403,072 bytes, 2026-07-04 16:09) to BOTH
+`~/.cargo/bin` (wins on PATH) and the winget package dir, so every launch path
+uses the fix. Toolchain restored via VS Build Tools `repair` (VCTools + Win11 SDK
+26100). The `psmux-warm-reaper` scheduled task is now redundant belt-and-suspenders
+— remove with `Unregister-ScheduledTask -TaskName psmux-warm-reaper -Confirm:$false`.
 
 ## Existing regression tests that cover this area
 `tests/repro_warm_server_leak.ps1`, `tests/test_issue120_warm_server_leak.ps1`,
