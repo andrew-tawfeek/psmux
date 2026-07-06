@@ -20,9 +20,20 @@
 .PARAMETER MinAgeSeconds
   Don't reap servers younger than this (default 30) to avoid racing a fresh spawn.
 
+.PARAMETER Install
+  (Self-elevating) register the recurring `psmux-warm-reaper` scheduled task.
+  Registered S4U + Hidden so it runs in a background session with NO console
+  window flashing every interval. Requires admin; elevates silently via RunAs.
+
+.PARAMETER Uninstall
+  (Self-elevating) unregister the `psmux-warm-reaper` scheduled task.
+
 .EXAMPLE
   pwsh -File scripts\reap-orphan-psmux.ps1 -WhatIf
   pwsh -File scripts\reap-orphan-psmux.ps1
+  pwsh -File scripts\reap-orphan-psmux.ps1 -Install                 # register hidden, every 5 min
+  pwsh -File scripts\reap-orphan-psmux.ps1 -Install -IntervalMinutes 10
+  pwsh -File scripts\reap-orphan-psmux.ps1 -Uninstall
 #>
 [CmdletBinding()]
 param(
@@ -30,8 +41,56 @@ param(
   [int]$MinAgeSeconds = 30,
   # Only reap disposable `__warm__` standby duplicates; never touch a named
   # session server. Safe for unattended/scheduled use.
-  [switch]$WarmOnly
+  [switch]$WarmOnly,
+  # --- scheduled-task management (self-elevating) ---
+  [switch]$Install,
+  [switch]$Uninstall,
+  [int]$IntervalMinutes = 5
 )
+
+# ---------------------------------------------------------------------------
+# Optional: (un)register the `psmux-warm-reaper` scheduled task and exit.
+# Registration needs admin; we self-elevate SILENTLY via RunAs (relies on the
+# machine's "elevate without prompting" consent policy). The task is created
+# LogonType=S4U ("run whether logged on or not") + Hidden, which runs it in a
+# background session so it NEVER pops a visible console window every interval.
+# If this task is ever recreated without those two flags it flashes a pwsh
+# window (title shows the AppData log-redirect path) on every run.
+# ---------------------------------------------------------------------------
+if ($Install -or $Uninstall) {
+  $taskName = 'psmux-warm-reaper'
+  $selfExe  = (Get-Process -Id $PID).Path   # the pwsh.exe/powershell.exe hosting us
+  $isAdmin  = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+
+  if (-not $isAdmin) {
+    $verb = if ($Uninstall) { '-Uninstall' } else { '-Install' }
+    Write-Host "Elevating to $($verb.TrimStart('-').ToLower()) scheduled task '$taskName'..." -ForegroundColor Cyan
+    Start-Process $selfExe -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList @(
+      '-NoProfile','-ExecutionPolicy','Bypass','-File',$PSCommandPath,$verb,'-IntervalMinutes',"$IntervalMinutes"
+    )
+    return
+  }
+
+  if ($Uninstall) {
+    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+    Write-Host "Unregistered scheduled task '$taskName'." -ForegroundColor Green
+    return
+  }
+
+  $log = Join-Path $env:LOCALAPPDATA 'psmux-reaper\reaper.log'
+  New-Item -ItemType Directory -Force -Path (Split-Path $log) | Out-Null
+
+  $argLine   = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""& '$PSCommandPath' -WarmOnly *>> '$log'"""
+  $action    = New-ScheduledTaskAction -Execute $selfExe -Argument $argLine
+  $trigger   = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes $IntervalMinutes)
+  # S4U + Hidden = background session, no console window ever.
+  $principal = New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\$env:USERNAME" -LogonType S4U -RunLevel Limited
+  $settings  = New-ScheduledTaskSettingsSet -Hidden -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+
+  Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+  Write-Host "Registered '$taskName': every $IntervalMinutes min, S4U + hidden (no console window)." -ForegroundColor Green
+  return
+}
 
 $ErrorActionPreference = 'SilentlyContinue'
 $serverImages = @('psmux.exe','pmux.exe','tmux.exe')
