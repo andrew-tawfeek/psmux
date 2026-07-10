@@ -3777,7 +3777,13 @@ fn run_main() -> io::Result<()> {
     // PSMUX_SESSION is set on child panes spawned by the server.
     // Both indicate we are already inside psmux.
     // Override with PSMUX_ALLOW_NESTING=1 if nesting is intentional.
-    if env::var("PSMUX_ALLOW_NESTING").ok().as_deref() != Some("1") {
+    //
+    // Attaching to an existing session is NOT nesting a new one: the attach
+    // subcommand sets PSMUX_REMOTE_ATTACH and falls through to this client
+    // launch path, so exempt it here — otherwise a leaked/inherited
+    // PSMUX_SESSION wrongly blocks `psmux attach`.
+    let is_attach = env::var("PSMUX_REMOTE_ATTACH").ok().as_deref() == Some("1");
+    if !is_attach && env::var("PSMUX_ALLOW_NESTING").ok().as_deref() != Some("1") {
         if env::var("PSMUX_ACTIVE").ok().as_deref() == Some("1")
             || env::var("PSMUX_SESSION").ok().filter(|v| !v.is_empty()).is_some()
         {
