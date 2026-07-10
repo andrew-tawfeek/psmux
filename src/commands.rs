@@ -378,9 +378,32 @@ fn generate_show_options(app: &AppState) -> String {
 /// Local join-pane: extract source pane and graft into target window.
 fn join_pane_local(app: &mut AppState, src_win: Option<usize>, src_pane: Option<usize>,
                    target_win: Option<usize>, target_pane: Option<usize>, horizontal: bool) {
-    let src_idx = src_win.unwrap_or(app.active_idx);
-    let raw_target_win = target_win.unwrap_or(app.active_idx);
-    if src_idx < app.windows.len() && raw_target_win < app.windows.len() && src_idx != raw_target_win {
+    // Resolve source/target display indices to Vec positions (default: active
+    // window). win_pos honors gapped indices left by renumber-windows off.
+    let src_pos = match src_win { Some(d) => app.win_pos(d), None => Some(app.active_idx) };
+    let tgt_pos = match target_win { Some(d) => app.win_pos(d), None => Some(app.active_idx) };
+    // tmux surfaces an explicit error rather than silently doing nothing when the
+    // target cannot be resolved. Without this, `join-pane -t :N` where window N does
+    // not exist (common when a user assumes base-index 1) fails with no feedback.
+    let src_idx = match src_pos {
+        Some(p) => p,
+        None => {
+            app.status_message = Some((format!("join-pane: can't find source window: {}", src_win.unwrap_or(0)), Instant::now(), None));
+            return;
+        }
+    };
+    let raw_target_win = match tgt_pos {
+        Some(p) => p,
+        None => {
+            app.status_message = Some((format!("join-pane: can't find window: {}", target_win.unwrap_or(0)), Instant::now(), None));
+            return;
+        }
+    };
+    if src_idx == raw_target_win {
+        app.status_message = Some(("join-pane: can't join a pane to its own window".to_string(), Instant::now(), None));
+        return;
+    }
+    {
         // Resolve source pane path
         let src_path = if let Some(pidx) = src_pane {
             let mut leaves = Vec::new();
@@ -405,6 +428,7 @@ fn join_pane_local(app: &mut AppState, src_win: Option<usize>, src_pane: Option<
             let tgt = if src_empty && raw_target_win > src_idx { raw_target_win - 1 } else { raw_target_win };
             if src_empty {
                 app.windows.remove(src_idx);
+                app.on_window_removed(src_idx);
                 if app.active_idx >= app.windows.len() {
                     app.active_idx = app.windows.len().saturating_sub(1);
                 }
@@ -441,10 +465,10 @@ fn generate_list_commands() -> String {
 
 /// Build the choose-tree data for the WindowChooser mode.
 pub fn build_choose_tree(app: &AppState) -> Vec<crate::session::TreeEntry> {
-    let current_windows: Vec<(String, usize, String, bool)> = app.windows.iter().enumerate().map(|(i, w)| {
+    let current_windows: Vec<(String, usize, String, bool, usize)> = app.windows.iter().enumerate().map(|(i, w)| {
         let panes = crate::tree::count_panes(&w.root);
         let size = format!("{}x{}", app.last_window_area.width, app.last_window_area.height);
-        (w.name.clone(), panes, size, i == app.active_idx)
+        (w.name.clone(), panes, size, i == app.active_idx, app.win_display_index(i))
     }).collect();
     list_all_sessions_tree(&app.session_name, &current_windows)
 }
@@ -473,11 +497,11 @@ pub fn parse_command_to_action(cmd: &str) -> Option<Action> {
                 Some(Action::NewWindow)
             }
         }
-        "split-window" | "splitw" => {
+        "split-window" | "splitw" | "split-pane" | "splitp" => {
             // If extra flags like -c, -d, -p, -F, or a shell command are present,
             // store as Command to preserve the full argument string.
             let has_extra = parts.iter().any(|p| matches!(*p, "-c" | "-d" | "-p" | "-l" | "-F" | "-P" | "-b" | "-f" | "-I" | "-Z" | "-e"))
-                || parts.iter().any(|p| !p.starts_with('-') && *p != "split-window" && *p != "splitw");
+                || parts.iter().any(|p| !p.starts_with('-') && *p != "split-window" && *p != "splitw" && *p != "split-pane" && *p != "splitp");
             if has_extra {
                 Some(Action::Command(cmd.to_string()))
             } else if parts.iter().any(|p| *p == "-h") {
@@ -821,7 +845,7 @@ pub fn execute_action(app: &mut AppState, action: &Action) -> io::Result<bool> {
         }
         Action::NewWindow => {
             let pty_system = portable_pty::native_pty_system();
-            create_window(&*pty_system, app, None, None)?;
+            create_window(&*pty_system, app, None, None, false)?;
         }
         Action::SplitHorizontal => {
             split_active(app, LayoutKind::Horizontal)?;
@@ -904,9 +928,9 @@ pub fn execute_command_prompt(app: &mut AppState) -> io::Result<()> {
         // execute_command_prompt() is only reached in embedded mode.
         "new-window" | "neww" => {
             let pty_system = portable_pty::native_pty_system();
-            create_window(&*pty_system, app, None, None)?;
+            create_window(&*pty_system, app, None, None, false)?;
         }
-        "split-window" | "splitw" => {
+        "split-window" | "splitw" | "split-pane" | "splitp" => {
             let kind = if parts.iter().any(|p| *p == "-h") { LayoutKind::Horizontal } else { LayoutKind::Vertical };
             split_active(app, kind)?;
         }
@@ -946,10 +970,10 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
     match parts[0] {
         "new-window" | "neww" => {
             if let Some(port) = app.control_port {
-                let _ = send_control_to_port(port, "new-window\n", &app.session_key);
+                let _ = send_control_to_port(port, &format!("{}\n", cmd), &app.session_key);
             }
         }
-        "split-window" | "splitw" => {
+        "split-window" | "splitw" | "split-pane" | "splitp" => {
             if let Some(port) = app.control_port {
                 // Forward the full command string to preserve -c, -d, -p etc. flags
                 let _ = send_control_to_port(port, &format!("{}\n", cmd), &app.session_key);
@@ -960,8 +984,10 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
         }
         "kill-window" | "killw" => {
             if app.windows.len() > 1 {
-                let mut win = app.windows.remove(app.active_idx);
+                let removed_pos = app.active_idx;
+                let mut win = app.windows.remove(removed_pos);
                 kill_all_children(&mut win.root);
+                app.on_window_removed(removed_pos);
                 if app.active_idx >= app.windows.len() {
                     app.active_idx = app.windows.len() - 1;
                 }
@@ -996,14 +1022,11 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
             if let Some(t_pos) = parts.iter().position(|p| *p == "-t") {
                 if let Some(t) = parts.get(t_pos + 1) {
                     if let Some(idx) = parse_window_target(t) {
-                        if idx >= app.window_base_index {
-                            let internal_idx = idx - app.window_base_index;
-                            if internal_idx < app.windows.len() {
-                                switch_with_copy_save(app, |app| {
-                                    app.last_window_idx = app.active_idx;
-                                    app.active_idx = internal_idx;
-                                });
-                            }
+                        if let Some(internal_idx) = app.win_pos(idx) {
+                            switch_with_copy_save(app, |app| {
+                                app.last_window_idx = app.active_idx;
+                                app.active_idx = internal_idx;
+                            });
                         }
                     }
                 }
@@ -1253,11 +1276,47 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
             }
         }
         "swap-pane" | "swapp" => {
-            if let Some(port) = app.control_port {
-                let dir = if parts.iter().any(|p| *p == "-U") { "-U" } else { "-D" };
+            // `-s <src> -t <dst>` swaps the two explicit panes (#442).
+            // `-t <target>` alone swaps the active pane with an explicit target
+            // pane (e.g. `swap-pane -t :.4` or `swap-pane -t %2`).  Without -t,
+            // fall back to the directional -U/-D/-L/-R swap.
+            let source = parts.iter().position(|p| *p == "-s")
+                .and_then(|i| parts.get(i + 1)).map(|s| s.to_string());
+            let target = parts.iter().position(|p| *p == "-t")
+                .and_then(|i| parts.get(i + 1)).map(|s| s.to_string());
+            let detach = parts.iter().any(|p| *p == "-d");
+            if let (Some(src), Some(tgt)) = (source.as_ref(), target.as_ref()) {
+                if let Some(port) = app.control_port {
+                    let d = if detach { " -d" } else { "" };
+                    let _ = send_control_to_port(port, &format!("swap-pane{} -s {} -t {}\n", d, src, tgt), &app.session_key);
+                } else {
+                    match (resolve_swap_pane_target_path(app, src), resolve_swap_pane_target_path(app, tgt)) {
+                        (Some(sp), Some(dp)) => { crate::window_ops::swap_pane_between(app, sp, dp, detach); }
+                        _ => { app.status_message = Some(("swap-pane: can't find pane".to_string(), Instant::now(), None)); }
+                    }
+                }
+            } else if let Some(tgt) = target {
+                if let Some(port) = app.control_port {
+                    let _ = send_control_to_port(port, &format!("swap-pane -t {}\n", tgt), &app.session_key);
+                } else {
+                    let path = resolve_swap_pane_target_path(app, &tgt);
+                    if let Some(path) = path {
+                        crate::window_ops::swap_pane_with_path(app, path);
+                    } else {
+                        app.status_message = Some((format!("swap-pane: can't find pane: {}", tgt), Instant::now(), None));
+                    }
+                }
+            } else if let Some(port) = app.control_port {
+                let dir = if parts.iter().any(|p| *p == "-U") { "-U" }
+                    else if parts.iter().any(|p| *p == "-L") { "-L" }
+                    else if parts.iter().any(|p| *p == "-R") { "-R" }
+                    else { "-D" };
                 let _ = send_control_to_port(port, &format!("swap-pane {}\n", dir), &app.session_key);
             } else {
-                let dir = if parts.iter().any(|p| *p == "-U") { FocusDir::Up } else { FocusDir::Down };
+                let dir = if parts.iter().any(|p| *p == "-L") { FocusDir::Left }
+                    else if parts.iter().any(|p| *p == "-R") { FocusDir::Right }
+                    else if parts.iter().any(|p| *p == "-U") { FocusDir::Up }
+                    else { FocusDir::Down };
                 crate::window_ops::swap_pane(app, dir);
             }
         }
@@ -1280,8 +1339,14 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
             if let Some(port) = app.control_port {
                 let _ = send_control_to_port(port, &format!("{}\n", cmd), &app.session_key);
             } else {
-                let kill = parts.iter().any(|p| *p == "-k");
-                crate::window_ops::respawn_active_pane(app, None, None, kill)?;
+                let empty = parts.iter().any(|p| *p == "-E");
+                let kill = parts.iter().any(|p| *p == "-k") || empty;
+                // Honor `-- <shell-command>` (issue #399).
+                let command = parts.iter().position(|p| *p == "--")
+                    .map(|i| parts[i + 1..].join(" "))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                crate::window_ops::respawn_active_pane(app, None, None, kill, command.as_deref(), empty)?;
             }
         }
         "toggle-sync" => {
@@ -1380,6 +1445,24 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
                                         key.to_string()
                                     }
                                 }
+                                // Ctrl+Shift+<punctuation/digit> collapsing to a C0 byte,
+                                // e.g. Ctrl+/ arriving as "C-S--" -> 0x1f (^_), matching
+                                // Ctrl+_ and tmux (issue #394).  Must precede the generic
+                                // C- arm, whose nth(2) would read the 'S' and mis-send Ctrl+S.
+                                s if (s.starts_with("C-S-") || s.starts_with("C-s-"))
+                                    && s.chars().count() == 5
+                                    && s.chars().nth(4).map_or(false, |c| !c.is_ascii_alphabetic()) =>
+                                {
+                                    if let Some(c) = s.chars().nth(4) {
+                                        if let Some(ctrl) = crate::input::ctrl_char_send_keys_byte(c) {
+                                            String::from(ctrl as char)
+                                        } else {
+                                            String::new()
+                                        }
+                                    } else {
+                                        key.to_string()
+                                    }
+                                }
                                 s if s.starts_with("C-") => {
                                     if let Some(c) = s.chars().nth(2) {
                                         if let Some(ctrl) = crate::input::ctrl_char_send_keys_byte(c) {
@@ -1417,7 +1500,8 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
                             };
                             if let Some(win) = app.windows.get_mut(app.active_idx) {
                                 if let Some(p) = crate::tree::active_pane_mut(&mut win.root, &win.active_path) {
-                                    let _ = p.writer.write_all(expanded.as_bytes());
+                                    // DECCKM app-cursor mode: SS3, not CSI (see crate::input::write_key_seq).
+                                    crate::input::write_key_seq(p, expanded.as_bytes());
                                     let _ = p.writer.flush();
                                 }
                             }
@@ -1818,7 +1902,7 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
                 let mut output = String::new();
                 for (i, win) in app.windows.iter().enumerate() {
                     if win.name.contains(pattern) {
-                        output.push_str(&format!("{}: {}\n", i + app.window_base_index, win.name));
+                        output.push_str(&format!("{}: {}\n", app.win_display_index(i), win.name));
                     }
                 }
                 if output.is_empty() { output.push_str(&format!("(no windows matching '{}')\n", pattern)); }
@@ -1829,10 +1913,16 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
             if let Some(port) = app.control_port {
                 let _ = send_control_to_port(port, &format!("{}\n", cmd), &app.session_key);
             } else {
-                let target = parts[1..].iter().find(|a| a.parse::<usize>().is_ok()).and_then(|s| s.parse().ok());
+                // Destination: `-t <win>` (accept ':'-prefixed) or bare positional.
+                let target = parts.windows(2).find(|w| w[0] == "-t")
+                    .and_then(|w| w[1].trim_start_matches(':').parse::<usize>().ok())
+                    .or_else(|| parts[1..].iter()
+                        .filter(|a| !a.starts_with('-'))
+                        .find_map(|s| s.trim_start_matches(':').parse::<usize>().ok()));
                 if let Some(t) = target {
-                    let t: usize = t;
-                    if t < app.windows.len() && app.active_idx != t {
+                    if app.window_indices_valid() {
+                        app.move_active_window_to_index(t);
+                    } else if t < app.windows.len() && app.active_idx != t {
                         let win = app.windows.remove(app.active_idx);
                         let insert_idx = if t > app.active_idx { t - 1 } else { t };
                         app.windows.insert(insert_idx.min(app.windows.len()), win);
@@ -1845,9 +1935,18 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
             if let Some(port) = app.control_port {
                 let _ = send_control_to_port(port, &format!("{}\n", cmd), &app.session_key);
             } else {
-                if let Some(target) = parts[1..].iter().find(|a| a.parse::<usize>().is_ok()).and_then(|s| s.parse::<usize>().ok()) {
-                    if target < app.windows.len() && app.active_idx != target {
-                        app.windows.swap(app.active_idx, target);
+                let src = parts.windows(2).find(|w| w[0] == "-s")
+                    .and_then(|w| w[1].trim_start_matches(':').parse::<usize>().ok());
+                let target = parts.windows(2).find(|w| w[0] == "-t")
+                    .and_then(|w| w[1].trim_start_matches(':').parse::<usize>().ok())
+                    .or_else(|| parts[1..].iter()
+                        .filter(|a| !a.starts_with('-'))
+                        .find_map(|s| s.trim_start_matches(':').parse::<usize>().ok()));
+                if let Some(t) = target {
+                    let spos = match src { Some(d) => app.win_pos(d).unwrap_or(d), None => app.active_idx };
+                    let tpos = app.win_pos(t).unwrap_or(t);
+                    if spos != tpos && spos < app.windows.len() && tpos < app.windows.len() {
+                        app.windows.swap(spos, tpos);
                     }
                 }
             }
@@ -1866,12 +1965,14 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
                     let src_id = app.windows[src].id;
                     let src_name = app.windows[src].name.clone();
                     let pty_system = portable_pty::native_pty_system();
-                    if let Ok(()) = crate::pane::create_window(&*pty_system, app, None, None) {
+                    if let Ok(()) = crate::pane::create_window(&*pty_system, app, None, None, false) {
                         let new_idx = app.windows.len() - 1;
                         app.windows[new_idx].linked_from = Some(src_id);
                         app.windows[new_idx].name = src_name;
                         if let Some(dst) = dst_idx {
-                            if dst < new_idx {
+                            if app.window_indices_valid() {
+                                app.move_active_window_to_index(dst);
+                            } else if dst < new_idx {
                                 let win = app.windows.remove(new_idx);
                                 app.windows.insert(dst, win);
                             }
@@ -1887,8 +1988,10 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
             if let Some(port) = app.control_port {
                 let _ = send_control_to_port(port, &format!("{}\n", cmd), &app.session_key);
             } else if app.windows.len() > 1 {
-                let mut win = app.windows.remove(app.active_idx);
+                let removed_pos = app.active_idx;
+                let mut win = app.windows.remove(removed_pos);
                 kill_all_children(&mut win.root);
+                app.on_window_removed(removed_pos);
                 if app.active_idx >= app.windows.len() {
                     app.active_idx = app.windows.len() - 1;
                 }
@@ -2343,6 +2446,23 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
     Ok(())
 }
 
+fn resolve_swap_pane_target_path(app: &AppState, target: &str) -> Option<Vec<usize>> {
+    if target.starts_with('{') {
+        return crate::window_ops::pane_path_at_position(app, target);
+    }
+    if app.windows.is_empty() {
+        return None;
+    }
+    let parsed = crate::cli::parse_target(target);
+    let win = &app.windows[app.active_idx];
+    match parsed.pane {
+        Some(p) if parsed.pane_is_id => crate::tree::find_path_by_id(&win.root, p),
+        Some(p) => p.checked_sub(app.pane_base_index)
+            .and_then(|idx| crate::tree::path_by_position(&win.root, idx)),
+        None => None,
+    }
+}
+
 #[cfg(test)]
 #[path = "../tests-rs/test_commands.rs"]
 mod tests;
@@ -2432,6 +2552,22 @@ mod tests_issue245_mouse_selection;
 mod tests_pr255_active_border;
 
 #[cfg(test)]
+#[path = "../tests-rs/test_pane_border_lines_render.rs"]
+mod tests_pane_border_lines_render;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_pane_content_box_drawing.rs"]
+mod tests_pane_content_box_drawing;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_copy_line_numbers_render.rs"]
+mod tests_copy_line_numbers_render;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_floating_render.rs"]
+mod tests_floating_render;
+
+#[cfg(test)]
 #[path = "../tests-rs/test_pr207_compat_bugs.rs"]
 mod tests_pr207_compat_bugs;
 
@@ -2442,3 +2578,15 @@ mod tests_named_buffers;
 #[cfg(test)]
 #[path = "../tests-rs/test_issue273_send_prefix.rs"]
 mod tests_issue273_send_prefix;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue383_swap_pane_targets.rs"]
+mod tests_issue383_swap_pane_targets;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue402_parse.rs"]
+mod tests_issue402_parse;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue426_split_pane_alias.rs"]
+mod tests_issue426_split_pane_alias;

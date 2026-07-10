@@ -598,10 +598,58 @@ pub(crate) fn is_known_command(app: &AppState, name: &str) -> bool {
     })
 }
 
+/// Strip a trailing `# comment` from a single config line.
+///
+/// In tmux a `#` begins a comment only when it is unquoted and appears at the
+/// start of the line or immediately after whitespace. A `#` inside single or
+/// double quotes (e.g. a `"#{...}"` format or `'#H'`), one escaped with a
+/// backslash, or one in the middle of a word (e.g. `colour#aabbcc`) is left
+/// untouched. This lets configs use trailing comments such as:
+///
+/// ```text
+/// set -g base-index 1   # start windows at 1
+/// ```
+///
+/// Issue #416.
+fn strip_inline_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut prev_ws = true; // start of line behaves like a word boundary
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            // Backslash escapes the next byte (outside single quotes), matching
+            // tmux's tokeniser. Skip both bytes so an escaped `#` stays literal.
+            b'\\' if !in_single => {
+                i += 2;
+                prev_ws = false;
+                continue;
+            }
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'#' if !in_single && !in_double && prev_ws => {
+                return line[..i].trim_end();
+            }
+            _ => {}
+        }
+        prev_ws = matches!(bytes[i], b' ' | b'\t');
+        i += 1;
+    }
+    line
+}
+
 pub fn parse_config_line(app: &mut AppState, line: &str) {
     let l = line.trim();
     if l.is_empty() || l.starts_with('#') { return; }
-    
+
+    // Strip a trailing inline `# comment` (issue #416). Done after the
+    // leading-`#` check above so whole-line comments are still skipped, and
+    // before any directive dispatch so trailing comments don't leak into
+    // command arguments.
+    let l = strip_inline_comment(l).trim_end();
+    if l.is_empty() { return; }
+
     let l = if l.ends_with('\\') {
         l.trim_end_matches('\\').trim()
     } else {
@@ -852,6 +900,10 @@ pub fn parse_option_value(app: &mut AppState, rest: &str, _is_global: bool) {
         "mouse-selection" => app.mouse_selection = matches!(value, "on" | "true" | "1"),
         "paste-detection" => app.paste_detection = matches!(value, "on" | "true" | "1"),
         "choose-tree-preview" => app.choose_tree_preview = matches!(value, "on" | "true" | "1"),
+        "bold-is-bright" => {
+            app.bold_is_bright = matches!(value, "on" | "true" | "1");
+            crate::platform::set_bold_is_bright(app.bold_is_bright);
+        }
         "prefix" => {
             if let Some(key) = parse_key_name(value) {
                 app.prefix_key = key;
@@ -2077,3 +2129,11 @@ mod tests_issue362_config_new_session;
 #[cfg(test)]
 #[path = "../tests-rs/test_issue370_config_warnings.rs"]
 mod tests_issue370_config_warnings;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue416_inline_comments.rs"]
+mod tests_issue416_inline_comments;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue425_bold_is_bright_option.rs"]
+mod tests_issue425_bold_is_bright_option;

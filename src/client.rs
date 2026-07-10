@@ -19,6 +19,20 @@ use crate::debug_log::{client_log, client_log_enabled, input_log, input_log_enab
 use crate::layout::RowRunsJson;
 use crate::tree::split_with_gaps;
 
+/// A floating pane (tmux new-pane) as shipped from the server: position, size,
+/// border style, focus, title, and the pane's rendered rows.
+#[derive(serde::Deserialize, Clone, Default)]
+pub(crate) struct FloatJson {
+    #[serde(default)] pub x: u16,
+    #[serde(default)] pub y: u16,
+    #[serde(default)] pub w: u16,
+    #[serde(default)] pub h: u16,
+    #[serde(default)] pub border: String,
+    #[serde(default)] pub focused: bool,
+    #[serde(default)] pub title: String,
+    #[serde(default)] pub rows: Vec<crate::layout::RowRunsJson>,
+}
+
 /// Extract the actual command from a confirm-before argument string.
 /// Handles: `confirm-before -p 'prompt text' kill-pane`
 /// Returns the command to execute after confirmation (e.g. "kill-pane").
@@ -561,6 +575,87 @@ fn collect_layout_borders(
     }
 }
 
+pub fn border_mask_from_layout(
+    node: &LayoutJson,
+    area: Rect,
+    buf_area: Rect,
+    zoomed: bool,
+) -> Vec<usize> {
+    let mut cells = Vec::new();
+    mark_layout_borders(node, area, buf_area, zoomed, &mut cells);
+    cells.sort_unstable();
+    cells.dedup();
+    cells
+}
+
+fn mark_layout_borders(
+    node: &LayoutJson,
+    area: Rect,
+    buf_area: Rect,
+    zoomed: bool,
+    cells: &mut Vec<usize>,
+) {
+    let LayoutJson::Split {
+        kind,
+        sizes,
+        children,
+    } = node
+    else {
+        return;
+    };
+    let effective_sizes: Vec<u16> = if sizes.len() == children.len() {
+        sizes.clone()
+    } else {
+        vec![(100 / children.len().max(1)) as u16; children.len()]
+    };
+    let is_horizontal = kind == "Horizontal";
+
+    if zoomed {
+        // Match render_layout_json's zoom early-return exactly: no separator
+        // drawn for this split, recurse into the chosen child at the SAME area.
+        if let Some(i) = effective_sizes.iter().position(|&s| s != 0) {
+            if let Some(child) = children.get(i) {
+                mark_layout_borders(child, area, buf_area, zoomed, cells);
+            }
+        }
+        return;
+    }
+
+    let rects = split_with_gaps(is_horizontal, &effective_sizes, area);
+    let w = buf_area.width as usize;
+    for i in 0..children.len().saturating_sub(1) {
+        if i >= rects.len() {
+            break;
+        }
+        if is_horizontal {
+            // Vertical separator line at column `pos`, spanning this split's own area height.
+            let pos = rects[i].x + rects[i].width;
+            if pos >= buf_area.x && pos < buf_area.x + buf_area.width {
+                for y in area.y..area.y + area.height {
+                    if y >= buf_area.y && y < buf_area.y + buf_area.height {
+                        cells.push((y - buf_area.y) as usize * w + (pos - buf_area.x) as usize);
+                    }
+                }
+            }
+        } else {
+            // Horizontal separator line at row `pos`, spanning this split's own area width.
+            let pos = rects[i].y + rects[i].height;
+            if pos >= buf_area.y && pos < buf_area.y + buf_area.height {
+                for x in area.x..area.x + area.width {
+                    if x >= buf_area.x && x < buf_area.x + buf_area.width {
+                        cells.push((pos - buf_area.y) as usize * w + (x - buf_area.x) as usize);
+                    }
+                }
+            }
+        }
+    }
+    for (i, child) in children.iter().enumerate() {
+        if i < rects.len() {
+            mark_layout_borders(child, rects[i], buf_area, zoomed, cells);
+        }
+    }
+}
+
 /// Check if any leaf in a LayoutJson subtree is the active pane.
 /// Compute the rectangle of the active pane by searching the LayoutJson tree.
 pub fn compute_active_rect_json(node: &LayoutJson, area: Rect) -> Option<Rect> {
@@ -678,6 +773,87 @@ pub fn render_clock_overlay(f: &mut Frame, area: Rect, colour: Color) {
 /// pane renderer used by both the main viewport and the choose-tree/
 /// choose-session preview, so a preview is a true miniature of the real
 /// window (same separators, same colors, same content rendering).
+/// Draw the active window's floating panes (tmux new-pane) as positioned
+/// overlays over the tiled layout. Called after `render_layout_json` and before
+/// the modal popup overlay, so popups still stack on top. Reuses the popup
+/// run-rendering; borders come from `-B` (mapped to ratatui border types),
+/// `none` draws no border. The focused float gets a highlighted border.
+pub(crate) fn render_float_overlays(f: &mut Frame, content_chunk: Rect, floats: &[FloatJson]) {
+    for fl in floats {
+        if fl.w < 2 || fl.h < 2 { continue; }
+        let w = fl.w.min(content_chunk.width);
+        let h = fl.h.min(content_chunk.height);
+        let x = content_chunk.x + fl.x.min(content_chunk.width.saturating_sub(w));
+        let y = content_chunk.y + fl.y.min(content_chunk.height.saturating_sub(h));
+        let area = Rect { x, y, width: w, height: h };
+        let border_type = match fl.border.as_str() {
+            "double" => Some(BorderType::Double),
+            "heavy" => Some(BorderType::Thick),
+            "none" => None,
+            // single/simple/number/spaces/unknown -> plain line box
+            _ => Some(BorderType::Plain),
+        };
+        let bcol = if fl.focused { Color::Green } else { Color::DarkGray };
+        let inner_w = if border_type.is_some() { w.saturating_sub(2) } else { w };
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        for row_data in &fl.rows {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            let mut col: u16 = 0;
+            for run in &row_data.runs {
+                if col >= inner_w { break; }
+                let fg = crate::style::map_color(&run.fg);
+                let bg = crate::style::map_color(&run.bg);
+                let mut style = Style::default().fg(fg).bg(bg);
+                if run.flags & 1  != 0 { style = style.add_modifier(Modifier::DIM); }
+                if run.flags & 2  != 0 { style = style.add_modifier(Modifier::BOLD); }
+                if run.flags & 4  != 0 { style = style.add_modifier(Modifier::ITALIC); }
+                if run.flags & 8  != 0 { style = style.add_modifier(Modifier::UNDERLINED); }
+                if run.flags & 16 != 0 { style = style.add_modifier(Modifier::REVERSED); }
+                if run.flags & 32 != 0 { style = style.add_modifier(Modifier::SLOW_BLINK); }
+                if run.flags & 128 != 0 { style = style.add_modifier(Modifier::CROSSED_OUT); }
+                let text: &str = if run.flags & 64 != 0 { " " } else if run.text.is_empty() { " " } else { &run.text };
+                let run_w = run.width.max(1);
+                if col + run_w > inner_w {
+                    let avail = (inner_w - col) as usize;
+                    let truncated: String = text.chars().take(avail).collect();
+                    if !truncated.is_empty() { spans.push(Span::styled(truncated, style)); }
+                    col = inner_w;
+                } else {
+                    spans.push(Span::styled(text.to_string(), style));
+                    col += run_w;
+                }
+            }
+            lines.push(Line::from(spans));
+        }
+        f.render_widget(Clear, area);
+        match border_type {
+            Some(bt) => {
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .border_type(bt)
+                    .border_style(Style::default().fg(bcol))
+                    .title(fl.title.clone());
+                let inner = block.inner(area);
+                f.render_widget(block, area);
+                f.render_widget(Paragraph::new(Text::from(lines)), inner);
+            }
+            None => {
+                f.render_widget(Paragraph::new(Text::from(lines)), area);
+            }
+        }
+    }
+}
+
+/// Copy-mode line-number rendering config, resolved once per frame from the
+/// `copy-mode-line-numbers` option and the active pane's scrollback size.
+#[derive(Clone, Copy)]
+pub struct CopyLnRender {
+    pub mode: crate::copy_line_numbers::CopyLnMode,
+    pub hsize: usize,
+    pub num_style: Style,
+    pub cur_style: Style,
+}
+
 pub fn render_layout_json(
     f: &mut Frame,
     node: &LayoutJson,
@@ -693,6 +869,8 @@ pub fn render_layout_json(
     border_status: &str,
     border_format: &str,
     total_panes: usize,
+    bchars: Option<crate::border_lines::BorderChars>,
+    copy_ln: Option<CopyLnRender>,
 ) {
     match node {
         LayoutJson::Leaf {
@@ -894,6 +1072,25 @@ pub fn render_layout_json(
                     lines.push(Line::from(spans));
                 }
             }
+            // Copy-mode line-number gutter (#copy-mode-line-numbers). Prepend a
+            // right-aligned number column to each visible row; content shifts
+            // right and the rightmost columns clip, matching tmux's reduced
+            // content width. Only the active copy-mode pane shows the gutter.
+            let gutter_w: u16 = if *copy_mode && *active {
+                copy_ln.map(|cfg| crate::copy_line_numbers::gutter_width(cfg.mode, cfg.hsize, inner.height as usize) as u16).unwrap_or(0)
+            } else { 0 };
+            if gutter_w > 0 {
+                if let Some(cfg) = copy_ln {
+                    let oy = *scroll_offset;
+                    let cy = copy_cursor_row.map(|r| r as usize).unwrap_or(usize::MAX);
+                    for (r, line) in lines.iter_mut().enumerate() {
+                        let txt = crate::copy_line_numbers::gutter_text(cfg.mode, gutter_w as usize, r, oy, cy, cfg.hsize);
+                        let sty = if crate::copy_line_numbers::is_current_row(r, cy) { cfg.cur_style } else { cfg.num_style };
+                        line.spans.insert(0, Span::styled(txt, sty));
+                    }
+                }
+            }
+
             f.render_widget(Clear, inner);
             let para = Paragraph::new(Text::from(lines));
             f.render_widget(para, inner);
@@ -930,9 +1127,10 @@ pub fn render_layout_json(
             if *copy_mode && *active {
                 if let (Some(cr), Some(cc)) = (copy_cursor_row, copy_cursor_col) {
                     let cr = (*cr).min(inner.height.saturating_sub(1));
-                    let cc = (*cc).min(inner.width.saturating_sub(1));
+                    // The gutter shifts content right, so the cursor shifts too.
+                    let cc = (*cc).min(inner.width.saturating_sub(1).saturating_sub(gutter_w));
                     let cy = inner.y + cr;
-                    let cx = inner.x + cc;
+                    let cx = inner.x + gutter_w + cc;
                     f.set_cursor_position((cx, cy));
                     let buf = f.buffer_mut();
                     let buf_area = buf.area;
@@ -975,7 +1173,7 @@ pub fn render_layout_json(
             if zoomed {
                 if let Some(i) = effective_sizes.iter().position(|&s| s != 0) {
                     if let Some(child) = children.get(i) {
-                        render_layout_json(f, child, area, dim_preds, border_fg, active_border_fg, clock_mode, clock_colour, active_rect, mode_style_str, zoomed, border_status, border_format, total_panes);
+                        render_layout_json(f, child, area, dim_preds, border_fg, active_border_fg, clock_mode, clock_colour, active_rect, mode_style_str, zoomed, border_status, border_format, total_panes, bchars, copy_ln);
                     }
                 }
                 return;
@@ -985,11 +1183,14 @@ pub fn render_layout_json(
 
             for (i, child) in children.iter().enumerate() {
                 if i < rects.len() {
-                    render_layout_json(f, child, rects[i], dim_preds, border_fg, active_border_fg, clock_mode, clock_colour, active_rect, mode_style_str, zoomed, border_status, border_format, total_panes);
+                    render_layout_json(f, child, rects[i], dim_preds, border_fg, active_border_fg, clock_mode, clock_colour, active_rect, mode_style_str, zoomed, border_status, border_format, total_panes, bchars, copy_ln);
                 }
             }
             let border_style = Style::default().fg(border_fg);
             let active_border_style = Style::default().fg(active_border_fg);
+            // pane-border-lines none: children are drawn, but no separators.
+            let Some(bc) = bchars else { return; };
+            let (v_char, h_char) = (bc.vertical, bc.horizontal);
             let buf = f.buffer_mut();
             for i in 0..children.len().saturating_sub(1) {
                 if i >= rects.len() { break; }
@@ -1011,7 +1212,7 @@ pub fn render_layout_json(
                                 let idx = (y - buf.area.y) as usize * buf.area.width as usize
                                     + (sep_x - buf.area.x) as usize;
                                 if idx < buf.content.len() {
-                                    buf.content[idx].set_char('│');
+                                    buf.content[idx].set_char(v_char);
                                     buf.content[idx].set_style(sty);
                                 }
                             }
@@ -1025,7 +1226,7 @@ pub fn render_layout_json(
                                 let idx = (y - buf.area.y) as usize * buf.area.width as usize
                                     + (sep_x - buf.area.x) as usize;
                                 if idx < buf.content.len() {
-                                    buf.content[idx].set_char('│');
+                                    buf.content[idx].set_char(v_char);
                                     buf.content[idx].set_style(sty);
                                 }
                             }
@@ -1045,7 +1246,7 @@ pub fn render_layout_json(
                                 let idx = (sep_y - buf.area.y) as usize * buf.area.width as usize
                                     + (x - buf.area.x) as usize;
                                 if idx < buf.content.len() {
-                                    buf.content[idx].set_char('─');
+                                    buf.content[idx].set_char(h_char);
                                     buf.content[idx].set_style(sty);
                                 }
                             }
@@ -1059,7 +1260,7 @@ pub fn render_layout_json(
                                 let idx = (sep_y - buf.area.y) as usize * buf.area.width as usize
                                     + (x - buf.area.x) as usize;
                                 if idx < buf.content.len() {
-                                    buf.content[idx].set_char('─');
+                                    buf.content[idx].set_char(h_char);
                                     buf.content[idx].set_style(sty);
                                 }
                             }
@@ -1359,6 +1560,7 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
     let mut srv_popup_lines: Vec<String> = Vec::new();
     #[allow(unused_assignments)]
     let mut srv_popup_rows: Vec<crate::layout::RowRunsJson> = Vec::new();
+    let mut srv_floats: Vec<FloatJson> = Vec::new();
     #[allow(unused_assignments)]
     let mut srv_popup_has_pty = false;
     let mut srv_popup_scroll: u16 = 0;
@@ -1400,7 +1602,7 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
     let mut srv_customize_options: Vec<CustomizeOption> = Vec::new();
 
     #[derive(serde::Deserialize, Default)]
-    struct WinStatus { id: usize, name: String, active: bool, #[serde(default)] activity: bool, #[serde(default)] tab_text: String }
+    struct WinStatus { id: usize, name: String, active: bool, #[serde(default)] activity: bool, #[serde(default)] bell: bool, #[serde(default)] last: bool, #[serde(default)] tab_text: String, #[serde(default)] idx: usize }
     
     fn default_base_index() -> usize { 1 }
     fn default_prediction_dimming() -> bool { dim_predictions_enabled() }
@@ -1409,6 +1611,7 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
     fn default_status_lines() -> usize { 1 }
     fn default_status_visible() -> bool { true }
     fn default_repeat_time() -> u64 { 500 }
+    fn default_bold_is_bright() -> bool { true }
     fn default_paste_detection() -> bool { true }
     fn default_mouse_selection() -> bool { true }
     fn default_scroll_enter_copy_mode() -> bool { true }
@@ -1481,6 +1684,18 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
         pane_border_status: Option<String>,
         #[serde(default)]
         pane_border_format: Option<String>,
+        #[serde(default)]
+        pane_border_lines: Option<String>,
+        /// copy-mode-line-numbers option (off/default/absolute/relative/hybrid)
+        #[serde(default)]
+        copy_mode_line_numbers: Option<String>,
+        /// Active pane scrollback size, for absolute/hybrid line numbers.
+        #[serde(default)]
+        copy_hsize: usize,
+        #[serde(default)]
+        copy_mode_line_number_style: Option<String>,
+        #[serde(default)]
+        copy_mode_current_line_number_style: Option<String>,
         /// window-status-format (short key to save bandwidth)
         #[serde(default)]
         wsf: Option<String>,
@@ -1496,6 +1711,21 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
         /// window-status-current-style
         #[serde(default)]
         wsc_style: Option<String>,
+        /// #451: status-left-style (was dropped in modularization)
+        #[serde(default)]
+        status_left_style: Option<String>,
+        /// #451: status-right-style
+        #[serde(default)]
+        status_right_style: Option<String>,
+        /// #451: window-status-activity-style
+        #[serde(default)]
+        wsa_style: Option<String>,
+        /// #451: window-status-bell-style
+        #[serde(default)]
+        wsb_style: Option<String>,
+        /// #451: window-status-last-style
+        #[serde(default)]
+        wsl_style: Option<String>,
         /// clock-mode active
         #[serde(default)]
         clock_mode: bool,
@@ -1583,6 +1813,12 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
         /// Repeat key timeout in ms (default: 500, synced from server)
         #[serde(default = "default_repeat_time")]
         repeat_time: u64,
+        /// bold-is-bright option (issue #425): controls whether the console
+        /// writer rewrites crossterm's 256-indexed basic colors to standard SGR.
+        /// The writer lives in this client process, so the value is synced from
+        /// the server and pushed into the writer's atomic each frame.
+        #[serde(default = "default_bold_is_bright")]
+        bold_is_bright: bool,
         /// Whether a pane is currently zoomed (borders should be hidden)
         #[serde(default)]
         zoomed: bool,
@@ -1602,6 +1838,9 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
         popup_rows: Vec<crate::layout::RowRunsJson>,
         #[serde(default)]
         popup_has_pty: bool,
+        /// Floating panes (tmux new-pane) overlaid on the active window.
+        #[serde(default)]
+        floats: Vec<FloatJson>,
         /// Confirm overlay active
         #[serde(default)]
         confirm_active: bool,
@@ -1678,9 +1917,8 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
     // Client-side tab position tracking for accurate mouse click detection.
     // The server's update_tab_positions() uses a different algorithm than what
     // the client actually renders, so we track positions at render time.
-    let mut client_tab_positions: Vec<(usize, u16, u16)> = Vec::new(); // (window_array_idx, x_start, x_end)
+    let mut client_tab_positions: Vec<(usize, u16, u16)> = Vec::new(); // (window_display_idx, x_start, x_end)
     let mut client_status_row: u16 = u16::MAX; // row where status bar tabs are rendered
-    let mut client_base_index: usize = 0; // base-index for window numbering
     let mut client_pane_rects: Vec<(usize, Rect)> = Vec::new();
     let mut client_borders: Vec<(Vec<usize>, String, usize, u16, u16, Vec<u16>, Rect)> = Vec::new();
     let mut client_content_area: Rect = Rect::default();
@@ -1710,6 +1948,11 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
     // Cache the last-sent DECSCUSR code so we only write it when it
     // actually changes (avoids resetting WT's blink timer every frame).
     let mut last_cursor_style: u8 = 255;
+    // Trap Ctrl+Break (and stray Ctrl+C) console signals so they interrupt the
+    // pane's foreground program instead of terminating this client and
+    // detaching the still-running session (issue #454).  The signal is drained
+    // into cmd_batch as `send-key C-Break` at the top of each iteration.
+    crate::platform::install_client_console_ctrl_handler();
     loop {
         // ── Poll background reconnect result (non-blocking) ──────────────────
         // If a background reconnect thread has finished, apply its result here
@@ -1851,6 +2094,17 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
             };
 
         cmd_batch.clear();
+
+        // ── Ctrl+Break signal → forward to pane (issue #454) ───────────
+        // A trapped Ctrl+Break console signal can't come through the key loop,
+        // so drain it here and relay it to the active pane's foreground process.
+        // Write straight to the server rather than via cmd_batch: cmd_batch is
+        // cleared every iteration and some event branches `continue` before the
+        // batch flush, which could silently drop the break.
+        if crate::platform::take_client_ctrl_break() {
+            let _ = writer.write_all(b"send-key C-Break\n");
+            let _ = writer.flush();
+        }
 
         // ── Windows paste pending-buffer management ────────────────────
         // Flush or promote chars based on how long they've been buffered.
@@ -2604,7 +2858,7 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
                                 // Query ALL sessions (like tmux choose-tree)
                                 let dir = format!("{}\\.psmux", home);
                                 if let Ok(entries) = std::fs::read_dir(&dir) {
-                                    let mut sessions: Vec<(String, Vec<(usize, String, bool, Vec<(usize, String)>)>)> = Vec::new();
+                                    let mut sessions: Vec<(String, Vec<(usize, String, bool, Vec<(usize, String)>, usize)>)> = Vec::new();
                                     for e in entries.flatten() {
                                         if let Some(fname) = e.file_name().to_str().map(|s| s.to_string()) {
                                             if let Some((base, ext)) = fname.rsplit_once('.') {
@@ -2627,7 +2881,7 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
                                                                     let mut win_data = Vec::new();
                                                                     for w in &wins {
                                                                         let panes: Vec<(usize, String)> = w.panes.iter().map(|p| (p.id, p.title.clone())).collect();
-                                                                        win_data.push((w.id, w.name.clone(), w.active, panes));
+                                                                        win_data.push((w.id, w.name.clone(), w.active, panes, w.idx));
                                                                     }
                                                                     sessions.push((base.to_string(), win_data));
                                                                 }
@@ -2656,11 +2910,11 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
                                             format!("{}: {} windows{}", sess_name, nw, attached),
                                             sess_name.clone()));
                                         if is_current {
-                                            for (wi, (wid, wname, active, panes)) in wins.iter().enumerate() {
+                                            for (wid, wname, active, panes, disp) in wins.iter() {
                                                 let marker = if *active { "*" } else { "" };
                                                 if *active { active_tree_row = Some(tree_entries.len()); }
                                                 tree_entries.push((true, *wid, 0,
-                                                    format!("  {}: {}{} ({} panes)", wi, wname, marker, panes.len()),
+                                                    format!("  {}: {}{} ({} panes)", disp, wname, marker, panes.len()),
                                                     sess_name.clone()));
                                                 for (pid, ptitle) in panes {
                                                     tree_entries.push((false, *wid, *pid,
@@ -2669,10 +2923,10 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
                                                 }
                                             }
                                         } else {
-                                            for (wi, (wid, wname, active, panes)) in wins.iter().enumerate() {
+                                            for (wid, wname, active, panes, disp) in wins.iter() {
                                                 let marker = if *active { "*" } else { "" };
                                                 tree_entries.push((true, *wid, 0,
-                                                    format!("  {}: {}{} ({} panes)", wi, wname, marker, panes.len()),
+                                                    format!("  {}: {}{} ({} panes)", disp, wname, marker, panes.len()),
                                                     sess_name.clone()));
                                             }
                                         }
@@ -3041,6 +3295,43 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
                                 // 'p' toggles the live preview pane in choose-tree
                                 KeyCode::Char('p') if tree_chooser => {
                                     preview_enabled = !preview_enabled;
+                                }
+                                // 'x' kills the highlighted window (mirrors the session
+                                // chooser's `x`). Scoped to a window row in the current
+                                // session: focus the window, then kill it. The digit-jump
+                                // buffer wins over the arrow cursor, same as Enter.
+                                KeyCode::Char('x') if tree_chooser => {
+                                    let target_idx: Option<usize> = if tree_num_buffer.is_empty() {
+                                        Some(tree_selected)
+                                    } else {
+                                        match tree_num_buffer.parse::<usize>() {
+                                            Ok(n) if n >= 1 && n <= tree_entries.len() => Some(n - 1),
+                                            _ => None,
+                                        }
+                                    };
+                                    if let Some(sel_idx) = target_idx {
+                                        // Copy out the fields we need so the immutable borrow
+                                        // ends before we mutate tree_entries below.
+                                        if let Some((is_win, wid, sess_name)) = tree_entries
+                                            .get(sel_idx)
+                                            .map(|(iw, w, _p, _l, s)| (*iw, *w, s.clone()))
+                                        {
+                                            if is_win && wid != usize::MAX && sess_name == current_session {
+                                                cmd_batch.push(format!("focus-window {}\n", wid));
+                                                cmd_batch.push("kill-window\n".into());
+                                                // Drop the killed row and clamp the cursor so
+                                                // the picker stays open for further kills.
+                                                tree_entries.remove(sel_idx);
+                                                if tree_selected >= tree_entries.len() && tree_selected > 0 {
+                                                    tree_selected -= 1;
+                                                }
+                                                if tree_entries.is_empty() {
+                                                    tree_chooser = false;
+                                                }
+                                                tree_num_buffer.clear();
+                                            }
+                                        }
+                                    }
                                 }
                                 KeyCode::Char(c) if tree_chooser && c.is_ascii_digit() => {
                                     // Append to the digit-jump buffer; Enter consumes it.
@@ -3648,8 +3939,9 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
                                         }
                                     }
                                     if let Some(idx) = clicked_tab {
-                                        let display_idx = idx + client_base_index;
-                                        cmd_batch.push(format!("select-window -t :{}\n", display_idx));
+                                        // client_tab_positions now stores the true display
+                                        // index (honors gaps from renumber-windows off).
+                                        cmd_batch.push(format!("select-window -t :{}\n", idx));
                                     }
                                 } else {
                                     // Border detection
@@ -4305,7 +4597,6 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
         }
         last_tree = state.tree;
         let base_index = state.base_index;
-        client_base_index = base_index;
         client_copy_mode = active_pane_in_copy_mode(&root);
         client_pwsh_selection = state.pwsh_mouse_selection;
         client_mouse_selection = state.mouse_selection;
@@ -4318,6 +4609,7 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
         clock_colour_str = state.clock_colour;
         let state_cursor_style_code = state.cursor_style_code;
         // Server-side overlay state (update persistent variables)
+        srv_floats = state.floats;
         srv_popup_active = state.popup_active;
         srv_popup_command = state.popup_command.unwrap_or_default();
         srv_popup_width = state.popup_width.unwrap_or(80);
@@ -4462,6 +4754,10 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
         scroll_enter_copy_mode = state.scroll_enter_copy_mode;
         // Sync repeat-time from server
         repeat_time_ms = state.repeat_time;
+        // Sync bold-is-bright (issue #425) into the console writer's atomic.
+        // The writer lives in this client process, so the server-side option
+        // value must be pushed here for the rewrite toggle to take effect.
+        crate::platform::set_bold_is_bright(state.bold_is_bright);
         // Update status-left / status-right from server (already format-expanded)
         if let Some(sl) = state.status_left {
             // Pass full string — visual truncation is handled by ratatui
@@ -4569,38 +4865,56 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
             let active_rect = compute_active_rect_json_zoom_aware(&root, content_chunk, state.zoomed);
             let clock_col = clock_colour_str.as_deref().map(|s| map_color(s)).unwrap_or(Color::Cyan);
             let border_status = state.pane_border_status.as_deref().unwrap_or("off");
-            let border_format = state.pane_border_format.as_deref().unwrap_or("");
+            // tmux defaults pane-border-format to a non-empty value, so enabling
+            // pane-border-status alone renders the pane title. Match that default
+            // when unset/empty (else the label gate skips and the border is blank) (#414).
+            let border_format = match state.pane_border_format.as_deref() {
+                Some(s) if !s.is_empty() => s,
+                _ => "#{pane_index} \"#{pane_title}\"",
+            };
             // O(N) per frame but pane counts are small in practice (typically < 20).
             let total_panes = if state.zoomed { 1 } else { root.count_leaves() };
-            render_layout_json(f, &root, content_chunk, dim_preds, pane_border_fg, pane_active_border_fg, clock_active, clock_col, active_rect, &mode_style_str, state.zoomed, border_status, border_format, total_panes);
-            fix_border_intersections(f.buffer_mut());
+            let bchars = crate::border_lines::border_chars(
+                state.pane_border_lines.as_deref().unwrap_or(crate::border_lines::DEFAULT));
+            // copy-mode-line-numbers: build the gutter render config from the
+            // option value + active pane scrollback size shipped in state.
+            let copy_ln = {
+                let mode = crate::copy_line_numbers::CopyLnMode::parse(
+                    state.copy_mode_line_numbers.as_deref().unwrap_or(crate::copy_line_numbers::DEFAULT));
+                if mode.is_active() {
+                    let num_style = state.copy_mode_line_number_style.as_deref()
+                        .map(crate::style::parse_tmux_style).unwrap_or_else(|| Style::default().fg(Color::DarkGray));
+                    let cur_style = state.copy_mode_current_line_number_style.as_deref()
+                        .map(crate::style::parse_tmux_style).unwrap_or_else(|| Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD));
+                    Some(CopyLnRender { mode, hsize: state.copy_hsize, num_style, cur_style })
+                } else { None }
+            };
+            render_layout_json(f, &root, content_chunk, dim_preds, pane_border_fg, pane_active_border_fg, clock_active, clock_col, active_rect, &mode_style_str, state.zoomed, border_status, border_format, total_panes, bchars, copy_ln);
+            let border_mask = border_mask_from_layout(&root, content_chunk, f.buffer_mut().area, state.zoomed);
+            fix_border_intersections(f.buffer_mut(), bchars, &border_mask);
             // render_json and fix_border_intersections can leave inconsistent styles
             // at intersections and along edges shared by nested splits.
             if let Some(ar) = active_rect {
                 let buf = f.buffer_mut();
                 let w = buf.area.width as usize;
-                let h = buf.area.height as usize;
                 let border_style = Style::default().fg(pane_border_fg);
                 let active_style = Style::default().fg(pane_active_border_fg);
-                for row in 0..h {
-                    for col in 0..w {
-                        let idx = row * w + col;
-                        if idx >= buf.content.len() { continue; }
-                        let ch = buf.content[idx].symbol().chars().next().unwrap_or(' ');
-                        // Only re-color junction characters. The straight │ and ─ separators
-                        // are now already colored correctly per-cell by render_layout_json based
-                        // on adjacency, so re-coloring them here would clobber that work for
-                        // 3+ pane layouts where a separator borders both active and inactive panes.
-                        if !matches!(ch, '┼' | '├' | '┤' | '┬' | '┴') { continue; }
-                        let x = buf.area.x + col as u16;
-                        let y = buf.area.y + row as u16;
-                        let adj = (x + 1 == ar.x && y >= ar.y && y < ar.y + ar.height)
-                            || (x == ar.x + ar.width && y >= ar.y && y < ar.y + ar.height)
-                            || (y + 1 == ar.y && x >= ar.x && x < ar.x + ar.width)
-                            || (y == ar.y + ar.height && x >= ar.x && x < ar.x + ar.width)
-                            || ((x + 1 == ar.x || x == ar.x + ar.width) && (y + 1 == ar.y || y == ar.y + ar.height));
-                        buf.content[idx].set_style(if adj { active_style } else { border_style });
-                    }
+                for &idx in &border_mask {
+                    if idx >= buf.content.len() { continue; }
+                    let ch = buf.content[idx].symbol().chars().next().unwrap_or(' ');
+                    // Only re-color junction characters. The straight │ and ─ separators
+                    // are now already colored correctly per-cell by render_layout_json based
+                    // on adjacency, so re-coloring them here would clobber that work for
+                    // 3+ pane layouts where a separator borders both active and inactive panes.
+                    if !matches!(ch, '┼' | '├' | '┤' | '┬' | '┴') { continue; }
+                    let x = buf.area.x + (idx % w) as u16;
+                    let y = buf.area.y + (idx / w) as u16;
+                    let adj = (x + 1 == ar.x && y >= ar.y && y < ar.y + ar.height)
+                        || (x == ar.x + ar.width && y >= ar.y && y < ar.y + ar.height)
+                        || (y + 1 == ar.y && x >= ar.x && x < ar.x + ar.width)
+                        || (y == ar.y + ar.height && x >= ar.x && x < ar.x + ar.width)
+                        || ((x + 1 == ar.x || x == ar.x + ar.width) && (y + 1 == ar.y || y == ar.y + ar.height));
+                    buf.content[idx].set_style(if adj { active_style } else { border_style });
                 }
             }
 
@@ -5192,7 +5506,14 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
                 client_log("status", &format!("parsing left_prefix ({} chars): [{}]",
                     left_prefix.len(), left_prefix.chars().take(100).collect::<String>()));
             }
-            let mut left_spans: Vec<Span> = crate::rendering::parse_inline_styles(&left_prefix, sb_base);
+            // #451: status-left-style is layered over the base status style so
+            // inline #[...] overrides in status-left still win. Dropped in the
+            // app.rs->client.rs modularization; restored here.
+            let left_base = match state.status_left_style.as_deref() {
+                Some(s) if !s.is_empty() => sb_base.patch(crate::rendering::parse_tmux_style(s)),
+                _ => sb_base,
+            };
+            let mut left_spans: Vec<Span> = crate::rendering::parse_inline_styles(&left_prefix, left_base);
 
             // Window tabs (the window list)
             let mut tab_spans_all: Vec<Span> = Vec::new();
@@ -5215,6 +5536,30 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
                     tab_spans_all.extend(sep_spans);
                     tab_cursor += sep_w;
                 }
+                // Normal (non-current) window-status-style, used as the base for
+                // flagged windows and the fallback for plain ones.
+                let normal_style = if let Some((fg, bg, bold)) = win_status_style {
+                    let mut s = Style::default();
+                    if let Some(c) = fg { s = s.fg(c); }
+                    if let Some(c) = bg { s = s.bg(c); }
+                    if bold { s = s.add_modifier(Modifier::BOLD); }
+                    s
+                } else {
+                    sb_base
+                };
+                // #451: restore the tmux flag-style priority that the monolithic
+                // app.rs renderer had (current > bell > activity > last > normal).
+                // The modularization dropped bell/last entirely and hard-coded the
+                // activity colour, so window-status-{activity,bell,last}-style had
+                // no effect. Each flagged style is layered over the normal style so
+                // an option that only sets fg keeps the normal bg, and full
+                // attributes like `reverse` (the activity/bell default) work.
+                let flag_style = |raw: &Option<String>| -> Option<Style> {
+                    match raw.as_deref() {
+                        Some(s) if !s.is_empty() => Some(normal_style.patch(crate::rendering::parse_tmux_style(s))),
+                        _ => None,
+                    }
+                };
                 let fallback_style = if w.active {
                     if let Some((fg, bg, bold)) = win_status_current_style {
                         let mut s = Style::default();
@@ -5225,27 +5570,20 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
                     } else {
                         sb_base
                     }
+                } else if w.bell {
+                    flag_style(&state.wsb_style).unwrap_or(normal_style)
                 } else if w.activity {
-                    Style::default()
-                        .fg(Color::Black)
-                        .bg(Color::White)
-                        .add_modifier(Modifier::BOLD)
+                    flag_style(&state.wsa_style).unwrap_or(normal_style)
+                } else if w.last {
+                    flag_style(&state.wsl_style).unwrap_or(normal_style)
                 } else {
-                    if let Some((fg, bg, bold)) = win_status_style {
-                        let mut s = Style::default();
-                        if let Some(c) = fg { s = s.fg(c); }
-                        if let Some(c) = bg { s = s.bg(c); }
-                        if bold { s = s.add_modifier(Modifier::BOLD); }
-                        s
-                    } else {
-                        sb_base
-                    }
+                    normal_style
                 };
                 let parsed = crate::rendering::parse_inline_styles(&tab_text, fallback_style);
                 let tab_start = tab_cursor;
                 let tab_w: u16 = parsed.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref()) as u16).sum();
                 tab_cursor += tab_w;
-                tab_rel_positions.push((i, tab_start, tab_cursor));
+                tab_rel_positions.push((w.idx, tab_start, tab_cursor));
                 tab_spans_all.extend(parsed);
             }
 
@@ -5255,7 +5593,12 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
                 client_log("status", &format!("parsing right_text ({} chars): [{}]",
                     right_text.len(), right_text.chars().take(100).collect::<String>()));
             }
-            let mut right_spans = crate::rendering::parse_inline_styles(&right_text, sb_base);
+            // #451: status-right-style, layered like status-left-style above.
+            let right_base = match state.status_right_style.as_deref() {
+                Some(s) if !s.is_empty() => sb_base.patch(crate::rendering::parse_tmux_style(s)),
+                _ => sb_base,
+            };
+            let mut right_spans = crate::rendering::parse_inline_styles(&right_text, right_base);
 
             // Enforce status-left-length / status-right-length truncation (tmux parity)
             crate::style::truncate_spans_to_width(&mut left_spans, state.status_left_length);
@@ -5371,7 +5714,7 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
                 client_tab_positions = layout.ranges.iter().filter_map(|(rt, s, e)| {
                     match rt {
                         crate::style::StatusRangeType::Window(idx) => {
-                            Some((*idx, *s + status_chunk.x, *e + status_chunk.x))
+                            Some((*idx + base_index, *s + status_chunk.x, *e + status_chunk.x))
                         }
                     }
                 }).collect();
@@ -5446,6 +5789,11 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
             }
 
             // ── Server-side overlay rendering ────────────────────────
+            // Floating panes (tmux new-pane) draw above the tiled layout but
+            // below modal popups so a popup still stacks on top.
+            if !srv_floats.is_empty() {
+                render_float_overlays(f, content_chunk, &srv_floats);
+            }
             if srv_popup_active {
                 let w = srv_popup_width.min(content_chunk.width.saturating_sub(2));
                 let h = srv_popup_height.min(content_chunk.height.saturating_sub(2));

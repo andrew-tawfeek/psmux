@@ -236,6 +236,36 @@ pub struct Window {
     pub zoom_saved: Option<Vec<(Vec<usize>, Vec<u16>)>>,
     /// If this window is a linked reference, stores the source window ID it was linked from.
     pub linked_from: Option<usize>,
+    /// Floating panes overlaid ABOVE this window's tiled layout (tmux `new-pane`).
+    /// Unlike a popup (a modal `Mode`), floating panes are persistent and coexist
+    /// with the tiled panes. Drawn in order, so later entries stack on top.
+    pub floating: Vec<FloatingPane>,
+    /// Index into `floating` of the pane currently holding input focus, if any.
+    /// When `None`, input goes to the tiled active pane.
+    pub floating_focus: Option<usize>,
+}
+
+/// A floating pane: a PTY-backed pane rendered as a positioned overlay above the
+/// tiled layout (tmux `new-pane`). Reuses the full `Pane` infrastructure
+/// (vt100 parsing, ConPTY I/O, screen serialization) exactly like popups do,
+/// but is persistent, positioned, movable, and resizable rather than modal.
+pub struct FloatingPane {
+    pub pane: Pane,
+    /// Top-left position within the window content area (0-based cols/rows).
+    pub x: u16,
+    pub y: u16,
+    /// Outer size in cells, including the 1-cell border on each side.
+    pub w: u16,
+    pub h: u16,
+    /// Border line style: a `pane-border-lines` value
+    /// (single/double/heavy/simple/none). Empty or "single" => default single.
+    pub border: String,
+    /// Unique pane id (shares the `next_pane_id` space with tiled panes).
+    pub id: usize,
+    pub title: String,
+    /// Last `-P` position keyword (top-left/centre/...), kept so the float can
+    /// be re-anchored when the terminal is resized. `None` for explicit coords.
+    pub position: Option<String>,
 }
 
 /// A menu item for display-menu
@@ -385,8 +415,17 @@ pub struct AppState {
     /// Default: off
     pub allow_predictions: bool,
     pub drag: Option<DragState>,
+    /// In-progress mouse drag on a floating pane (move/resize), if any.
+    pub float_drag: Option<FloatDrag>,
     pub last_window_area: Rect,
     pub mouse_enabled: bool,
+    /// bold-is-bright: when on (default), rewrite crossterm's 256-indexed
+    /// `38;5;N`/`48;5;N` (N<=15) back to the standard 30-37/90-97 SGR codes so
+    /// the outer terminal applies "bold is bright" to the 16 basic colors
+    /// (issue #425).  Turn off to pass crossterm's output through untouched,
+    /// which keeps explicit 256-indexed low colors byte-accurate at the cost of
+    /// losing bold-is-bright on basic colors.
+    pub bold_is_bright: bool,
     /// scroll-enter-copy-mode: when off, mouse scroll at a shell prompt does NOT
     /// auto-enter copy mode.  Default: on (tmux parity).
     pub scroll_enter_copy_mode: bool,
@@ -420,6 +459,14 @@ pub struct AppState {
     pub status_left: String,
     pub status_right: String,
     pub window_base_index: usize,
+    /// Stable per-window display indices, parallel to `windows` and kept sorted
+    /// ascending. `window_indices[i]` is the tmux-style number of `windows[i]`.
+    /// Decoupling the display number from the Vec position lets `renumber-windows
+    /// off` (the default) leave gaps when a window is killed, matching tmux.
+    /// When this vec is out of sync with `windows` (e.g. mock AppState in unit
+    /// tests that push windows directly), the helper methods fall back to the
+    /// legacy affine mapping `pos + window_base_index`, so nothing breaks.
+    pub window_indices: Vec<usize>,
     pub copy_anchor: Option<(u16,u16)>,
     /// Scroll offset when copy_anchor was set (for viewport-relative adjustment)
     pub copy_anchor_scroll_offset: usize,
@@ -702,6 +749,189 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Whether this is the hidden `__warm__` pre-spawn server: a server started
+    /// ahead of time so the next `new-session` can claim it instead of paying a
+    /// cold-start. It has no client and no visible session until it is claimed
+    /// and renamed to a real session, so it must sit out anything that assumes a
+    /// real, client-facing session - status-interval timers, startup
+    /// client-attached/session-created hooks, and the like.
+    pub fn is_warm_server(&self) -> bool {
+        self.session_name == "__warm__"
+    }
+
+    /// Whether this server should run the periodic `status-interval` timer,
+    /// which fires user `status-interval` hooks and re-renders the status line
+    /// so time formats (`%H:%M:%S`, `%r`, ...) stay current.
+    ///
+    /// The `__warm__` server has no clients and no visible status bar, so it must
+    /// not run this timer: otherwise a global `status-interval` hook fires twice -
+    /// once on the real server and once on the warm one. Once claimed and renamed,
+    /// it is no longer warm and runs the timer normally.
+    pub fn should_run_status_interval_timer(&self) -> bool {
+        self.status_interval > 0 && !self.is_warm_server()
+    }
+
+    /// Whether a pane whose shell exited on its own should have its surviving
+    /// descendant processes (backgrounded children) force-terminated when the
+    /// pane is pruned. Controlled by the `@kill-descendants` user option;
+    /// defaults to on because Windows has no SIGHUP/pty process groups, so
+    /// without the sweep those descendants (and their conhosts) leak.
+    ///
+    /// `set -g @kill-descendants off` restores tmux-on-Unix semantics, where a
+    /// deliberately backgrounded process outlives its pane's shell. Explicit
+    /// kill-pane/kill-window/kill-session paths always kill the full tree,
+    /// matching psmux's long-standing behavior, and are not affected by this.
+    pub fn kill_descendants_on_exit(&self) -> bool {
+        match self.user_options.get("@kill-descendants") {
+            Some(v) => !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "off" | "0" | "false" | "no"
+            ),
+            None => true,
+        }
+    }
+
+    /// Reap a dead client's `client_registry` entry exactly once, keeping the
+    /// `attached_clients` counter in lock-step with the registry.
+    ///
+    /// Returns `true` only when an entry was actually present and removed, so
+    /// callers run teardown side effects (resize, hooks, destroy-unattached)
+    /// only on a real reap. It is idempotent: a second reap of the same `cid`
+    /// is a safe no-op that leaves `attached_clients` untouched. This prevents
+    /// the over-decrement that a duplicate `ClientDetach` for one `cid` would
+    /// otherwise cause (registry entry present ⟺ counted, guaranteed by
+    /// `ClientAttach` incrementing and inserting together).
+    pub fn reap_client(&mut self, cid: u64) -> bool {
+        self.client_sizes.remove(&cid);
+        if self.client_registry.remove(&cid).is_some() {
+            self.attached_clients = self.attached_clients.saturating_sub(1);
+            self.client_prefix_active = false;
+            if self.latest_client_id == Some(cid) {
+                self.latest_client_id = self.client_registry.keys().max().copied();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// True when `window_indices` is a valid parallel array for `windows`.
+    /// When false (e.g. a mock AppState that pushed windows directly), the
+    /// index helpers use the legacy affine mapping so existing behavior holds.
+    pub fn window_indices_valid(&self) -> bool {
+        self.window_indices.len() == self.windows.len() && !self.windows.is_empty()
+    }
+
+    /// move-window: give the active window display index `target`, then keep the
+    /// arrays sorted by index. Refuses (returns false) if another window already
+    /// holds `target`, matching tmux. Returns false when indices are not tracked
+    /// so the caller can use the legacy Vec-position move.
+    pub fn move_active_window_to_index(&mut self, target: usize) -> bool {
+        if !self.window_indices_valid() { return false; }
+        if let Some(p) = self.win_pos(target) {
+            if p != self.active_idx { return false; } // occupied by another window
+            return true; // already at target
+        }
+        self.window_indices[self.active_idx] = target;
+        self.resort_windows_by_index();
+        true
+    }
+
+    /// Display (tmux-style) index of the window at Vec position `pos`.
+    pub fn win_display_index(&self, pos: usize) -> usize {
+        if self.window_indices_valid() {
+            self.window_indices.get(pos).copied()
+                .unwrap_or(pos + self.window_base_index)
+        } else {
+            pos + self.window_base_index
+        }
+    }
+
+    /// Vec position of the window whose display index is `display`, if any.
+    pub fn win_pos(&self, display: usize) -> Option<usize> {
+        if self.window_indices_valid() {
+            self.window_indices.iter().position(|&x| x == display)
+        } else if display >= self.window_base_index {
+            let pos = display - self.window_base_index;
+            if pos < self.windows.len() { Some(pos) } else { None }
+        } else {
+            None
+        }
+    }
+
+    /// Next display index for an appended window: one past the current highest
+    /// so the parallel array stays sorted without reordering. (tmux also fills
+    /// interior gaps; psmux appends to avoid reshuffling `active_idx`, which the
+    /// detached new-window restore relies on. Gaps from kills still persist.)
+    ///
+    /// Derived purely from `window_indices` (not `windows.len()`): this is called
+    /// from `on_window_appended` *after* the window was pushed, so the two arrays
+    /// are momentarily out of sync and a length-based computation would collide
+    /// with an existing index.
+    pub fn alloc_window_index(&self) -> usize {
+        self.window_indices.iter().copied().max()
+            .map(|m| m + 1)
+            .unwrap_or(self.window_base_index)
+    }
+
+    /// Rewrite indices to contiguous base, base+1, ... in Vec order.
+    /// tmux does this only when `renumber-windows` is on.
+    fn renumber_windows_contiguous(&mut self) {
+        for i in 0..self.window_indices.len() {
+            self.window_indices[i] = i + self.window_base_index;
+        }
+    }
+
+    /// Keep `windows` and `window_indices` sorted ascending by index, preserving
+    /// which window is active by re-resolving `active_idx` via the window id.
+    fn resort_windows_by_index(&mut self) {
+        if !self.window_indices_valid() { return; }
+        let active_id = self.windows.get(self.active_idx).map(|w| w.id);
+        let mut order: Vec<usize> = (0..self.windows.len()).collect();
+        order.sort_by_key(|&i| self.window_indices[i]);
+        if order.iter().enumerate().all(|(i, &o)| i == o) { return; } // already sorted
+        let mut new_windows: Vec<Window> = Vec::with_capacity(self.windows.len());
+        let mut new_indices: Vec<usize> = Vec::with_capacity(self.windows.len());
+        for &i in &order {
+            new_indices.push(self.window_indices[i]);
+        }
+        // Move windows out in the new order without cloning.
+        let mut taken: Vec<Option<Window>> = self.windows.drain(..).map(Some).collect();
+        for &i in &order {
+            new_windows.push(taken[i].take().unwrap());
+        }
+        self.windows = new_windows;
+        self.window_indices = new_indices;
+        if let Some(aid) = active_id {
+            if let Some(p) = self.windows.iter().position(|w| w.id == aid) {
+                self.active_idx = p;
+            }
+        }
+    }
+
+    /// Call right after a new window was pushed onto `windows`. Assigns it the
+    /// next display index (append semantics; see `alloc_window_index`). Does not
+    /// touch `active_idx` — the caller owns that. Only maintains the parallel
+    /// array when it was already in sync (or when this is the first window), so
+    /// mock AppState that pushes windows directly stays in affine-fallback mode.
+    pub fn on_window_appended(&mut self) {
+        if self.window_indices.len() + 1 == self.windows.len() {
+            let idx = self.alloc_window_index();
+            self.window_indices.push(idx);
+        }
+    }
+
+    /// Call right after `windows.remove(pos)`. Drops the parallel index and,
+    /// when `renumber-windows` is on, renumbers the survivors contiguously.
+    pub fn on_window_removed(&mut self, pos: usize) {
+        if self.window_indices.len() == self.windows.len() + 1 && pos < self.window_indices.len() {
+            self.window_indices.remove(pos);
+            if self.renumber_windows {
+                self.renumber_windows_contiguous();
+            }
+        }
+    }
+
     /// Create a new AppState with sensible defaults.
     /// Caller should set `session_name` and call `load_config()` after construction.
     pub fn new(session_name: String) -> Self {
@@ -719,8 +949,10 @@ impl AppState {
                 .unwrap_or(false),
             allow_predictions: false,
             drag: None,
+            float_drag: None,
             last_window_area: Rect { x: 0, y: 0, width: 120, height: 30 },
             mouse_enabled: true,
+            bold_is_bright: true,
             scroll_enter_copy_mode: true,
             pwsh_mouse_selection: false,
             mouse_selection: true,
@@ -732,6 +964,7 @@ impl AppState {
             status_left: "[#S] ".to_string(),
             status_right: "#{?window_bigger,[#{window_offset_x}#,#{window_offset_y}] ,}\"#{=21:pane_title}\" %H:%M %d-%b-%y".to_string(),
             window_base_index: 0,
+            window_indices: Vec::new(),
             copy_anchor: None,
             copy_anchor_scroll_offset: 0,
             copy_pos: None,
@@ -897,6 +1130,23 @@ pub struct DragState {
     pub total_pixels: u16,
 }
 
+/// An in-progress mouse drag on a floating pane (tmux moves/resizes floats by
+/// dragging). Grabbing the body moves it; grabbing the bottom/right edge resizes.
+#[derive(Clone, Copy)]
+pub struct FloatDrag {
+    /// Index into the active window's `floating` vec.
+    pub index: usize,
+    pub mode: FloatDragMode,
+}
+
+#[derive(Clone, Copy)]
+pub enum FloatDragMode {
+    /// Move: the cursor's offset (dx, dy) from the float's top-left at grab time.
+    Move { dx: u16, dy: u16 },
+    /// Resize from the bottom-right corner.
+    Resize,
+}
+
 #[derive(Clone)]
 pub enum Action { 
     DisplayPanes, 
@@ -927,10 +1177,32 @@ pub enum Action {
 pub struct Bind { pub key: (KeyCode, KeyModifiers), pub action: Action, pub repeat: bool }
 
 pub enum CtrlReq {
-    NewWindow(Option<String>, Option<String>, bool, Option<String>),  // cmd, name, detached, start_dir
-    NewWindowPrint(Option<String>, Option<String>, bool, Option<String>, Option<String>, mpsc::Sender<String>),  // cmd, name, detached, start_dir, format, resp
-    SplitWindow(LayoutKind, Option<String>, bool, Option<String>, Option<(u16, bool)>, mpsc::Sender<String>),  // kind, cmd, detached, start_dir, size (value, is_percent), error_resp
-    SplitWindowPrint(LayoutKind, Option<String>, bool, Option<String>, Option<(u16, bool)>, Option<String>, mpsc::Sender<String>),  // kind, cmd, detached, start_dir, size (value, is_percent), format, resp
+    NewWindow(Option<String>, Option<String>, bool, Option<String>, Option<String>, bool),  // cmd, name, detached, start_dir, title (-T), empty (-E)
+    NewWindowPrint(Option<String>, Option<String>, bool, Option<String>, Option<String>, mpsc::Sender<String>, Option<String>, bool),  // cmd, name, detached, start_dir, format, resp, title (-T), empty (-E)
+    SplitWindow(LayoutKind, Option<String>, bool, Option<String>, Option<(u16, bool)>, mpsc::Sender<String>, Option<String>),  // kind, cmd, detached, start_dir, size (value, is_percent), error_resp, title (-T)
+    SplitWindowPrint(LayoutKind, Option<String>, bool, Option<String>, Option<(u16, bool)>, Option<String>, mpsc::Sender<String>, Option<String>),  // kind, cmd, detached, start_dir, size (value, is_percent), format, resp, title (-T)
+    /// new-pane: create a floating pane over the active window's layout.
+    /// Flags match tmux: `-X`/`-Y` position, `-x`/`-y` size, `-B` border,
+    /// `-T` title, `-c` dir, `-d` detached, `-P` print (returns the pane id).
+    NewFloat {
+        command: String,
+        /// -X x-position (top-left column); None = centre horizontally.
+        x: Option<u16>,
+        /// -Y y-position (top-left row); None = centre vertically.
+        y: Option<u16>,
+        /// -x width (outer, incl. border).
+        w: Option<u16>,
+        /// -y height (outer, incl. border).
+        h: Option<u16>,
+        border: String,
+        title: Option<String>,
+        start_dir: Option<String>,
+        detached: bool,
+        /// -E: create an empty pane (no command / process).
+        empty: bool,
+        /// -P: reply with the new pane id over `resp`.
+        resp: Option<mpsc::Sender<String>>,
+    },
     KillPane,
     KillPaneById(usize),
     CapturePane(mpsc::Sender<String>),
@@ -1032,6 +1304,20 @@ pub enum CtrlReq {
     /// Fields: session name, optional client CWD, response sender.
     ClaimSession(String, Option<String>, mpsc::Sender<String>),
     SwapPane(String),
+    /// swap-pane -t <target>: swap the active pane with the pane identified by
+    /// (target, pane_is_id).  When `pane_is_id` is true the value is a pane id
+    /// (`%N`); otherwise it is a user-facing pane index that is normalized
+    /// using pane-base-index before resolving a positional pane path.
+    SwapPaneTarget(usize, bool),
+    /// swap-pane -s <src> -t <dst>: swap the two explicit panes named by
+    /// `-s` and `-t` (issue #442).  Each pane is a (value, is_id) pair
+    /// resolved the same way as `SwapPaneTarget`.  `detach` is true when
+    /// `-d` was given: the active pane is left unchanged (following its pane
+    /// to the new slot); otherwise, per tmux, the `-t` pane becomes active.
+    SwapPaneSrcDst { src: usize, src_is_id: bool, dst: usize, dst_is_id: bool, detach: bool },
+    /// swap-pane -t <token>: swap the active pane with the pane at a layout
+    /// position token (e.g. `{top-right}`).  Layout-independent.
+    SwapPanePosition(String),
     ResizePane(String, u16),
     SetBuffer(String),
     /// Set a named buffer: (name, content)
@@ -1066,7 +1352,7 @@ pub enum CtrlReq {
         target_pane: Option<usize>,
         horizontal: bool,
     },
-    RespawnPane(Option<String>, bool),  // optional workdir (-c), kill flag (-k)
+    RespawnPane(Option<String>, bool, Option<String>, bool),  // optional workdir (-c), kill flag (-k), command (-- shell-command), empty (-E)
     BindKey(String, String, String, bool),  // table, key, command, repeat
     UnbindKey(String, Option<String>),  // key, optional table (None = prefix)
     UnbindAll,
@@ -1081,7 +1367,8 @@ pub enum CtrlReq {
     ShowWindowOptions(mpsc::Sender<String>),
     SourceFile(String),
     MoveWindow(Option<usize>),
-    SwapWindow(usize),
+    // (source display index, target display index); source None = active window
+    SwapWindow(Option<usize>, usize),
     /// link-window: (source window index, target insertion index)
     LinkWindow(Option<usize>, Option<usize>),
     UnlinkWindow,
@@ -1275,6 +1562,21 @@ pub static PTY_DATA_READY: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// Set by the parser thread when any pane's `cpr_pending` flag is raised.
 /// Lets the server loop skip the tree walk when no CPR response is needed.
 pub static CPR_DATA_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Issue #440: `pipe-pane` output routing.
+///
+/// A pane's PTY reader thread tees every raw output chunk to any pipe writer
+/// registered under its `pane_id`, so `pipe-pane -o '<cmd>'` actually receives
+/// the pane transcript on the child's stdin (previously the child was spawned
+/// with a piped stdin that nothing ever wrote to, so it blocked on an empty
+/// pipe forever and the sink stayed 0 bytes).
+///
+/// `PIPE_PANE_COUNT` is a cheap gate: it lets every reader thread skip the mutex
+/// entirely in the overwhelmingly common case where no pipe is active, so panes
+/// that are not being piped pay nothing. The server handler (`CtrlReq::PipePane`)
+/// pushes/removes `(pane_id, child_stdin)` entries and keeps the count in sync.
+pub static PIPE_PANE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static PIPE_WRITERS: Mutex<Vec<(usize, std::process::ChildStdin)>> = Mutex::new(Vec::new());
 
 /// Tracked persistent client TCP streams.
 /// Connection handlers register clones here so the server can explicitly
@@ -1476,3 +1778,11 @@ pub struct ParsedTarget {
 #[cfg(test)]
 #[path = "../tests-rs/test_pr267_backpressure_proof.rs"]
 mod tests_pr267_backpressure;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue434_reap_client.rs"]
+mod tests_issue434_reap_client;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_kill_descendants_option.rs"]
+mod tests_kill_descendants_option;

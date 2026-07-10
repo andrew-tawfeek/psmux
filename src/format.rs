@@ -154,7 +154,7 @@ pub fn expand_format_for_window(fmt: &str, app: &AppState, win_idx: usize) -> St
                     i += 2; continue;
                 }
                 b'I' => {
-                    let n = if win_idx < app.windows.len() { win_idx + app.window_base_index } else { 0 };
+                    let n = if win_idx < app.windows.len() { app.win_display_index(win_idx) } else { 0 };
                     result.push_str(&n.to_string());
                     i += 2; continue;
                 }
@@ -856,6 +856,7 @@ fn lookup_option(name: &str, app: &AppState) -> Option<String> {
         "escape-time" => Some(app.escape_time_ms.to_string()),
         "history-limit" => Some(app.history_limit.to_string()),
         "mouse" => Some(if app.mouse_enabled { "on".into() } else { "off".into() }),
+        "bold-is-bright" => Some(if app.bold_is_bright { "on".into() } else { "off".into() }),
         "scroll-enter-copy-mode" => Some(if app.scroll_enter_copy_mode { "on".into() } else { "off".into() }),
         "choose-tree-preview" => Some(if app.choose_tree_preview { "on".into() } else { "off".into() }),
         "mode-keys" => Some(app.mode_keys.clone()),
@@ -1046,6 +1047,9 @@ pub fn expand_var(var: &str, app: &AppState, win_idx: usize) -> String {
                 "session_name" => app.session_name.clone(),
                 "session_windows" => app.windows.len().to_string(),
                 "session_id" => format!("${}", app.session_id),
+                "session_path" => std::env::current_dir()
+                    .map(|d| d.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
                 "pid" | "server_pid" => std::process::id().to_string(),
                 "version" => VERSION.to_string(),
                 "host" | "hostname" => hostname_cached(),
@@ -1095,10 +1099,12 @@ pub fn expand_var(var: &str, app: &AppState, win_idx: usize) -> String {
         }
         "session_grouped" => if app.session_group.is_some() { "1".into() } else { "0".into() },
         "session_format" | "session_many_attached" => if app.attached_clients > 1 { "1".into() } else { "0".into() },
-        "session_path" => env::var("HOME").or_else(|_| env::var("USERPROFILE")).unwrap_or_default(),
+        "session_path" => std::env::current_dir()
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_default(),
 
         // ── Window ──
-        "window_index" => (win_idx + app.window_base_index).to_string(),
+        "window_index" => app.win_display_index(win_idx).to_string(),
         "window_name" => win.name.clone(),
         "window_active" => if win_idx == app.active_idx { "1".into() } else { "0".into() },
         "window_panes" => count_panes(&win.root).to_string(),
@@ -1632,6 +1638,7 @@ pub fn expand_var(var: &str, app: &AppState, win_idx: usize) -> String {
 
         // ── Options as format variables ──
         "mouse" => if app.mouse_enabled { "on".into() } else { "off".into() },
+        "bold-is-bright" => if app.bold_is_bright { "on".into() } else { "off".into() },
         "scroll-enter-copy-mode" => if app.scroll_enter_copy_mode { "on".into() } else { "off".into() },
         "choose-tree-preview" => if app.choose_tree_preview { "on".into() } else { "off".into() },
         "prefix" => format_key_binding(&app.prefix_key),

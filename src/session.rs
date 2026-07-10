@@ -72,11 +72,70 @@ pub fn next_session_name(ns_prefix: Option<&str>) -> String {
     id.to_string()
 }
 
+/// Serializes session-id allocation within this process. Without it, two
+/// threads (e.g. concurrent `new-session` handling, or the test harness running
+/// tests in parallel) can both read the same value from the counter file before
+/// either writes back, and hand out duplicate ids.
+static SESSION_ID_ALLOC: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Best-effort cross-process advisory lock backed by an atomically-created lock
+/// file. Separate psmux server processes share the same `next_session_id`
+/// counter, so the in-process mutex alone is not enough; this closes the
+/// read-modify-write gap across processes too. Released on drop. A lock left by
+/// a crashed process is taken over once it is clearly stale; the guarded
+/// critical section is sub-millisecond, so the staleness bound never steals a
+/// live lock.
+struct CounterLock {
+    path: String,
+}
+
+impl CounterLock {
+    const STALE_AFTER: Duration = Duration::from_secs(5);
+
+    fn acquire(path: String) -> Self {
+        for _ in 0..2000 {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    let _ = write!(f, "{}", std::process::id());
+                    return CounterLock { path };
+                }
+                Err(_) => {
+                    // Take over a stale lock left behind by a crashed holder.
+                    let stale = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .map(|t| t.elapsed().map(|d| d >= Self::STALE_AFTER).unwrap_or(false))
+                        .unwrap_or(false);
+                    if stale {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+        // Never observed in practice (the critical section is microseconds);
+        // proceed rather than hang session creation indefinitely.
+        CounterLock { path }
+    }
+}
+
+impl Drop for CounterLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// Allocate a globally unique session ID by reading and incrementing
 /// the persistent counter file `.psmux/next_session_id`.
+///
+/// The read-modify-write is serialized within the process by `SESSION_ID_ALLOC`
+/// and across processes by an advisory lock file, so concurrent callers can
+/// never observe the same `current` and return duplicate ids.
 pub fn allocate_session_id() -> usize {
+    let _guard = SESSION_ID_ALLOC.lock().unwrap_or_else(|e| e.into_inner());
     let home = env::var("USERPROFILE").or_else(|_| env::var("HOME")).unwrap_or_default();
     let counter_path = format!("{}\\.psmux\\next_session_id", home);
+    let _xlock = CounterLock::acquire(format!("{}.lock", counter_path));
     let current = std::fs::read_to_string(&counter_path)
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
@@ -92,11 +151,34 @@ pub fn write_session_id_file(port_file_base: &str, session_id: usize) {
     let _ = std::fs::write(&sid_path, session_id.to_string());
 }
 
-/// Remove the `.sid` file for a session.
+/// Remove the `.sid` file for a session. Also removes the twin `.pid` file
+/// (issue #448): both are per-session identity sentinels written together by
+/// `ensure_session_registry_files`, and every session-teardown site already
+/// calls this, so piggybacking `.pid` cleanup here keeps the registry consistent
+/// without touching each teardown call site.
 pub fn remove_session_id_file(port_file_base: &str) {
     let home = env::var("USERPROFILE").or_else(|_| env::var("HOME")).unwrap_or_default();
     let sid_path = format!("{}\\.psmux\\{}.sid", home, port_file_base);
     let _ = std::fs::remove_file(&sid_path);
+    remove_session_pid_file(port_file_base);
+}
+
+/// Write a `.pid` file recording the OS process ID of the server that owns this
+/// session (issue #448). The stale-port cleanup only knew a server by its TCP
+/// port; a wedged server that stopped listening but hasn't exited could not be
+/// targeted by identity at all. The PID gives every registry entry a stable
+/// process anchor.
+pub fn write_session_pid_file(port_file_base: &str, pid: u32) {
+    let home = env::var("USERPROFILE").or_else(|_| env::var("HOME")).unwrap_or_default();
+    let pid_path = format!("{}\\.psmux\\{}.pid", home, port_file_base);
+    let _ = std::fs::write(&pid_path, pid.to_string());
+}
+
+/// Remove the `.pid` file for a session.
+pub fn remove_session_pid_file(port_file_base: &str) {
+    let home = env::var("USERPROFILE").or_else(|_| env::var("HOME")).unwrap_or_default();
+    let pid_path = format!("{}\\.psmux\\{}.pid", home, port_file_base);
+    let _ = std::fs::remove_file(&pid_path);
 }
 
 /// Resolve a tmux session ID (`$N`) to the port file base name of the
@@ -139,6 +221,220 @@ pub fn cleanup_stale_port_files() {
 
 fn cleanup_stale_port_files_in(psmux_dir: &Path) {
     cleanup_stale_port_files_in_with(psmux_dir, probe_session_for_cleanup);
+}
+
+/// Image-name stems (lower-case, no extension) that count as a psmux server for
+/// the orphan reaper. Only processes whose executable matches one of these are
+/// ever candidates for termination — an unrelated app that happens to hold a
+/// loopback listener is never touched.
+const PSMUX_SERVER_IMAGE_NAMES: &[&str] = &["psmux", "tmux", "pmux"];
+
+/// Grace period before a live server process is eligible for orphan reaping.
+/// A server that just bound its socket but hasn't finished writing its `.port`
+/// file yet (or a concurrent `new-session` still coming up) would otherwise look
+/// untracked; requiring the process to be older than this avoids that race. The
+/// spawn-race itself is fixed in #444 — this reaper is only the accumulation
+/// backstop, so it can afford to skip very young processes and catch them next
+/// startup instead.
+const ORPHAN_REAP_MIN_AGE: Duration = Duration::from_secs(10);
+
+/// A live psmux server process discovered by the reaper: its PID, every loopback
+/// port it listens on, and its process creation time (FILETIME 100ns ticks).
+#[derive(Clone, Debug, PartialEq)]
+struct ServerCandidate {
+    pid: u32,
+    ports: Vec<u16>,
+    creation_ft: u64,
+}
+
+/// Pure orphan-selection policy (unit-testable, no OS calls).
+///
+/// A candidate server is an orphan to reap iff ALL hold:
+///  - it is not this very process (`self_pid`),
+///  - its PID is not recorded in any live registry entry (`tracked_pids`),
+///  - NONE of its listening ports is claimed by a registry `.port` file
+///    (`tracked_ports`) — i.e. nothing references this server, so it is a
+///    duplicate / lost headless server rather than a legitimate session,
+///  - it was created at or before `age_cutoff_ft` (older than the grace window),
+///    so a just-spawned server still writing its registry files is never reaped.
+///
+/// The port check is the primary anchor: a legitimate server ALWAYS has a
+/// `.port` file pointing at it, so it can never be selected even if its `.pid`
+/// file is missing (backward compatibility with servers started before #448).
+fn select_orphan_pids(
+    candidates: &[ServerCandidate],
+    tracked_ports: &std::collections::HashSet<u16>,
+    tracked_pids: &std::collections::HashSet<u32>,
+    self_pid: u32,
+    age_cutoff_ft: u64,
+) -> Vec<u32> {
+    let mut out = Vec::new();
+    for c in candidates {
+        if c.pid == self_pid { continue; }
+        if tracked_pids.contains(&c.pid) { continue; }
+        if c.ports.iter().any(|p| tracked_ports.contains(p)) { continue; }
+        // Only reap processes old enough to have finished registering.
+        if age_cutoff_ft != 0 && c.creation_ft > age_cutoff_ft { continue; }
+        out.push(c.pid);
+    }
+    out
+}
+
+/// Read the set of ports referenced by `.port` files and the set of PIDs
+/// recorded in `.pid` files whose sibling `.port` still exists. A `.pid` without
+/// a live `.port` is ignored so a dead-then-reused PID can't be treated as
+/// tracked.
+fn read_tracked_registry(psmux_dir: &Path)
+    -> (std::collections::HashSet<u16>, std::collections::HashSet<u32>)
+{
+    let mut tracked_ports = std::collections::HashSet::new();
+    let mut tracked_pids = std::collections::HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(psmux_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match path.extension().and_then(|e| e.to_str()) {
+                Some("port") => {
+                    if let Ok(s) = std::fs::read_to_string(&path) {
+                        if let Ok(p) = s.trim().parse::<u16>() { tracked_ports.insert(p); }
+                    }
+                }
+                Some("pid") => {
+                    // Only trust a PID whose session still has a live .port file.
+                    let port_sibling = path.with_extension("port");
+                    if port_sibling.exists() {
+                        if let Ok(s) = std::fs::read_to_string(&path) {
+                            if let Ok(pid) = s.trim().parse::<u32>() { tracked_pids.insert(pid); }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (tracked_ports, tracked_pids)
+}
+
+/// Terminate live psmux *server* processes that no registry entry accounts for
+/// (issue #448). Complements `cleanup_stale_port_files`, which only removes
+/// registry files for servers already proven dead: this pass finds a live but
+/// orphaned server (a spawn-race duplicate, or a crashed client's headless
+/// server) and reaps the process itself, bounding the process count regardless
+/// of how the duplicate arose.
+pub fn reap_orphaned_servers() {
+    let home = match env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
+        Ok(h) => h,
+        Err(_) => return,
+    };
+    let psmux_dir = format!("{}\\.psmux", home);
+    reap_orphaned_servers_in(Path::new(&psmux_dir));
+}
+
+fn reap_orphaned_servers_in(psmux_dir: &Path) {
+    use crate::platform::process_kill;
+
+    let (tracked_ports, tracked_pids) = read_tracked_registry(psmux_dir);
+    let self_pid = std::process::id();
+
+    // Capture the reuse-guard cutoff BEFORE enumerating: any process we see now
+    // was created at or before this instant, so a PID reused afterwards is
+    // rejected by terminate_server_pid (#447 guard).
+    let now_ft = process_kill::now_process_filetime();
+    // 100ns ticks in the grace window; a process is "old enough" to reap only if
+    // its creation time is at or before now - grace.
+    let grace_ticks = (ORPHAN_REAP_MIN_AGE.as_nanos() / 100) as u64;
+    let age_cutoff_ft = now_ft.saturating_sub(grace_ticks);
+
+    // Group loopback listeners by PID, keeping only psmux-image server processes.
+    let mut by_pid: std::collections::HashMap<u32, Vec<u16>> = std::collections::HashMap::new();
+    for (pid, port) in process_kill::loopback_listener_pids() {
+        by_pid.entry(pid).or_default().push(port);
+    }
+    let mut candidates: Vec<ServerCandidate> = Vec::new();
+    for (pid, ports) in by_pid {
+        let is_psmux = crate::platform::process_info::get_process_name(pid)
+            .map(|n| {
+                let n = n.to_ascii_lowercase();
+                PSMUX_SERVER_IMAGE_NAMES.contains(&n.as_str())
+            })
+            .unwrap_or(false);
+        if !is_psmux { continue; }
+        let creation_ft = process_kill::process_creation_time(pid).unwrap_or(u64::MAX);
+        candidates.push(ServerCandidate { pid, ports, creation_ft });
+    }
+
+    let orphans = select_orphan_pids(&candidates, &tracked_ports, &tracked_pids, self_pid, age_cutoff_ft);
+    for pid in orphans {
+        if crate::debug_log::session_log_enabled() {
+            crate::debug_log::session_log("reaper", &format!(
+                "terminating orphaned psmux server pid {} (no registry entry references it)", pid));
+        }
+        process_kill::terminate_server_pid(pid, now_ft);
+    }
+}
+
+/// Windows FILETIME ticks (100ns since 1601-01-01) for a `SystemTime`.
+/// Used to compare a process creation time against a registry file mtime.
+fn system_time_to_filetime_ticks(t: SystemTime) -> Option<u64> {
+    const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
+    let since_unix = t.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(UNIX_EPOCH_AS_FILETIME.saturating_add((since_unix.as_nanos() / 100) as u64))
+}
+
+/// Slack allowed between a `.pid` file's last write and the recorded process's
+/// creation time before the PID is considered recycled. A legitimate server is
+/// always created BEFORE it writes its `.pid`, so its creation time can never
+/// exceed the file mtime; the margin only absorbs filesystem/clock jitter.
+const PID_REUSE_MARGIN_TICKS: u64 = 60 * 10_000_000; // 60s in 100ns ticks
+
+/// Definitive liveness verdict from the `.pid` sentinel written next to every
+/// `.port` file (issue #448) — no network round-trip.
+///
+/// This is what keeps CLI startup O(microseconds) per registry entry: a TCP
+/// probe of a dead port can burn its full connect timeout on Windows (stealth
+/// firewall behavior never sends RST on loopback for some configurations) and
+/// then classify as Inconclusive, leaving the stale file to tax EVERY future
+/// invocation. The process table answers instantly and definitively.
+///
+/// Returns:
+///   Some(true)  - recorded PID is a live psmux-image process created no later
+///                 than the `.pid` file was written -> genuinely our server.
+///   Some(false) - PID gone, recycled by a non-psmux image, or recycled by a
+///                 psmux process created long after the file -> server is dead.
+///   None        - no usable `.pid` anchor (pre-#448 registry) -> caller must
+///                 fall back to the network probe.
+fn pid_anchor_verdict(port_path: &Path) -> Option<bool> {
+    // The process-table queries below are Windows-only; other platforms fall
+    // back to the network probe rather than misreading stub returns as "dead".
+    if !cfg!(windows) {
+        return None;
+    }
+    let pid_path = port_path.with_extension("pid");
+    let pid: u32 = std::fs::read_to_string(&pid_path).ok()?.trim().parse().ok()?;
+    let name = match crate::platform::process_info::get_process_name(pid) {
+        // No such process (a same-user psmux server is always openable with
+        // QUERY_LIMITED_INFORMATION, so an unopenable PID is not our server).
+        None => return Some(false),
+        Some(n) => n.to_ascii_lowercase(),
+    };
+    if !PSMUX_SERVER_IMAGE_NAMES.contains(&name.as_str()) {
+        // PID recycled by an unrelated application; our server is gone.
+        return Some(false);
+    }
+    // PID-reuse guard (same idea as the #447 reaper guard): a psmux process
+    // created well AFTER the .pid file was last written cannot be the server
+    // that wrote it. When either timestamp is unavailable, err towards alive.
+    if let Some(created_ft) = crate::platform::process_kill::process_creation_time(pid) {
+        if let Some(mtime_ft) = std::fs::metadata(&pid_path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(system_time_to_filetime_ticks)
+        {
+            if created_ft > mtime_ft.saturating_add(PID_REUSE_MARGIN_TICKS) {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
 }
 
 /// Resolve the session key stored alongside a `.port` file (the sibling
@@ -210,6 +506,26 @@ where
                         }
                     }
                 }
+                // PID-anchor fast path (issue #448 sentinel): the process table
+                // answers liveness instantly and definitively, so registry
+                // entries with a `.pid` sibling never pay a network probe.
+                // Dead-port probes are not just slow (they can burn the full
+                // connect timeout per attempt on Windows loopback) - they are
+                // also inconclusive, so stale files were never reaped and the
+                // probe tax repeated on every subsequent CLI invocation.
+                match pid_anchor_verdict(&path) {
+                    Some(true) => continue, // live server; nothing to clean
+                    Some(false) => {
+                        if crate::debug_log::session_log_enabled() {
+                            crate::debug_log::session_log("cleanup", &format!(
+                                "reaping '{}': recorded server PID is dead or recycled",
+                                registry_base(&path)));
+                        }
+                        remove_session_registry_files(&path);
+                        continue;
+                    }
+                    None => {} // no .pid anchor; fall through to the network probe
+                }
                 if let Ok(port_str) = std::fs::read_to_string(&path) {
                     if let Ok(port) = port_str.trim().parse::<u16>() {
                         let key = read_key_for_port_path(&path);
@@ -246,6 +562,10 @@ fn remove_session_registry_files(port_path: &Path) {
     let _ = std::fs::remove_file(&key_path);
     let sid_path = port_path.with_extension("sid");
     let _ = std::fs::remove_file(&sid_path);
+    // Also drop the twin .pid sentinel (issue #448) so a dead server's PID
+    // never lingers to be mistaken for a live tracked process by the reaper.
+    let pid_path = port_path.with_extension("pid");
+    let _ = std::fs::remove_file(&pid_path);
 }
 
 /// Outcome of a single AUTH handshake against the listener on a port.
@@ -749,6 +1069,16 @@ pub fn classify_sessions_parallel(
     })
 }
 
+/// PID-anchor liveness for the session registered under `base`, for
+/// enumeration paths (e.g. CLI `list-sessions`) that would otherwise pay a
+/// TCP connect timeout per dead entry. Some(false) = definitively dead
+/// (reap + skip), Some(true) = live, None = no anchor (probe as usual).
+pub fn registry_pid_anchor_alive(base: &str) -> Option<bool> {
+    let home = env::var("USERPROFILE").or_else(|_| env::var("HOME")).ok()?;
+    let port_path = format!("{}\\.psmux\\{}.port", home, base);
+    pid_anchor_verdict(Path::new(&port_path))
+}
+
 /// Reap a single session's registry files (`.port`/`.key`/`.sid`) by base name.
 ///
 /// Used when a probe proves the session is dead. Safe against a live server:
@@ -903,8 +1233,14 @@ pub fn resolve_last_session_name() -> Option<String> {
 /// When `ns` is None, only non-namespaced sessions (no "__" in name) are considered.
 pub fn resolve_last_session_name_ns(ns: Option<&str>) -> Option<String> {
     let home = env::var("USERPROFILE").or_else(|_| env::var("HOME")).ok()?;
-    let dir = format!("{}\\.psmux", home);
-    let last = std::fs::read_to_string(format!("{}\\last_session", dir)).ok();
+    resolve_last_session_name_ns_in(std::path::Path::new(&format!("{}\\.psmux", home)), ns)
+}
+
+/// Registry-directory-parameterized variant of [`resolve_last_session_name_ns`]:
+/// the most recent real (non-warm) session base in namespace `ns`. Taking the
+/// dir explicitly lets routing be unit-tested without mutating `USERPROFILE`/`HOME`.
+pub fn resolve_last_session_name_ns_in(dir: &std::path::Path, ns: Option<&str>) -> Option<String> {
+    let last = std::fs::read_to_string(dir.join("last_session")).ok();
     if let Some(name) = last {
         let name = name.trim().to_string();
         // Only accept the cached last_session if it matches the namespace filter
@@ -912,13 +1248,12 @@ pub fn resolve_last_session_name_ns(ns: Option<&str>) -> Option<String> {
             Some(n) => name.starts_with(&format!("{}__", n)),
             None => !name.contains("__"),
         };
-        if ns_ok {
-            let p = format!("{}\\{}.port", dir, name);
-            if std::path::Path::new(&p).exists() { return Some(name); }
+        if ns_ok && dir.join(format!("{}.port", name)).exists() {
+            return Some(name);
         }
     }
     let mut picks: Vec<(String, std::time::SystemTime)> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&dir) {
+    if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             if let Some(fname) = e.file_name().to_str() {
                 if let Some((base, ext)) = fname.rsplit_once('.') {
@@ -936,6 +1271,65 @@ pub fn resolve_last_session_name_ns(ns: Option<&str>) -> Option<String> {
     });
     picks.sort_by_key(|(_, t)| *t);
     picks.last().map(|(n, _)| n.clone())
+}
+
+/// Resolve the routing target session (the port-file base name) for a CLI
+/// command that did not name an explicit `-t session`.
+///
+/// Socket-selection precedence follows tmux: `-L`/`-S` take precedence over
+/// `$TMUX`, which tmux consults only when neither is given (tmux.c `main()`:
+/// `if (path == NULL && label == NULL)`). psmux has no single socket, so this
+/// maps to: adopt the current server named by `$TMUX` only when its session is
+/// in the requested `-L` namespace; otherwise resolve within the namespace (the
+/// most-recent session, else the namespaced `X__default`).
+///
+/// `$TMUX` (set inside every psmux pane, formatted `<socketpath>,<port>,<idx>`)
+/// identifies the current server via its control `<port>`; `psmux_dir` is the
+/// `.psmux` registry directory of `<base>.port` files; `l_socket_name` is the
+/// `-L` namespace, if any. Returns the base to route to, or `None`.
+pub fn resolve_routing_target(
+    l_socket_name: Option<&str>,
+    tmux_env: Option<&str>,
+    psmux_dir: &std::path::Path,
+) -> Option<String> {
+    // Adopt the current server (named by `$TMUX`) only when it is in-namespace.
+    if let Some(tmux_val) = tmux_env {
+        if let Some(base) = session_base_owning_tmux_port(tmux_val, psmux_dir) {
+            let in_namespace = match l_socket_name {
+                Some(ns) => base.starts_with(&format!("{}__", ns)),
+                None => true,
+            };
+            if in_namespace {
+                return Some(base);
+            }
+        }
+    }
+    // Otherwise the most recent real session in the namespace,
+    if let Some(name) = resolve_last_session_name_ns_in(psmux_dir, l_socket_name) {
+        return Some(name);
+    }
+    // else a namespaced `X__default` so `-L X` never leaks to the un-namespaced
+    // `default` server. With no `-L`, stay unresolved (the caller keeps "default").
+    l_socket_name.map(|ns| format!("{}__default", ns))
+}
+
+/// Find the session port-file base whose control port matches the one encoded
+/// in a `$TMUX` value (`<socketpath>,<port>,<idx>`). Warm (standby) sessions are
+/// internal-only and never adopted.
+fn session_base_owning_tmux_port(tmux_val: &str, psmux_dir: &std::path::Path) -> Option<String> {
+    let port: u16 = tmux_val.split(',').nth(1)?.trim().parse().ok()?;
+    for entry in std::fs::read_dir(psmux_dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.extension().map(|e| e == "port").unwrap_or(false) {
+            if let Ok(port_str) = std::fs::read_to_string(&path) {
+                if port_str.trim().parse::<u16>().ok() == Some(port) {
+                    let base = path.file_stem().and_then(|s| s.to_str())?;
+                    return if is_warm_session(base) { None } else { Some(base.to_string()) };
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn resolve_default_session_name() -> Option<String> {
@@ -1010,7 +1404,7 @@ pub struct TreeEntry {
 
 /// List all running sessions and their windows for choose-tree display.
 /// Queries each running server via its TCP port for window list info.
-pub fn list_all_sessions_tree(current_session: &str, current_windows: &[(String, usize, String, bool)]) -> Vec<TreeEntry> {
+pub fn list_all_sessions_tree(current_session: &str, current_windows: &[(String, usize, String, bool, usize)]) -> Vec<TreeEntry> {
     let home = match env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
         Ok(h) => h,
         Err(_) => return vec![],
@@ -1058,12 +1452,12 @@ pub fn list_all_sessions_tree(current_session: &str, current_windows: &[(String,
 
         if is_current {
             // Use local data for the current session (fast, no IPC)
-            for (i, (wname, panes, size, is_active)) in current_windows.iter().enumerate() {
+            for (wname, panes, size, is_active, disp_idx) in current_windows.iter() {
                 tree.push(TreeEntry {
                     session_name: name.clone(),
                     session_port: *port,
                     is_session_header: false,
-                    window_index: Some(i),
+                    window_index: Some(*disp_idx),
                     window_name: wname.clone(),
                     window_panes: *panes,
                     window_size: size.clone(),
@@ -1199,3 +1593,19 @@ mod tests;
 #[cfg(test)]
 #[path = "../tests-rs/test_issue250_root_cause.rs"]
 mod tests_issue250_root_cause;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_session_id_alloc_race.rs"]
+mod tests_session_id_alloc_race;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue448_orphan_reaper.rs"]
+mod tests_issue448_orphan_reaper;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_startup_stale_port_tax.rs"]
+mod tests_startup_stale_port_tax;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_l_socket_tmux_precedence.rs"]
+mod tests_l_socket_tmux_precedence;

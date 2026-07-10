@@ -146,20 +146,17 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> io::Result<bool> {
                 KeyCode::Down => { switch_with_copy_save(app, |app| move_focus(app, FocusDir::Down)); true }
                 KeyCode::Char(d) if d.is_ascii_digit() => {
                     let idx = d.to_digit(10).unwrap() as usize;
-                    if idx >= app.window_base_index {
-                        let internal_idx = idx - app.window_base_index;
-                        if internal_idx < app.windows.len() {
-                            switch_with_copy_save(app, |app| {
-                                app.last_window_idx = app.active_idx;
-                                app.active_idx = internal_idx;
-                            });
-                        }
+                    if let Some(internal_idx) = app.win_pos(idx) {
+                        switch_with_copy_save(app, |app| {
+                            app.last_window_idx = app.active_idx;
+                            app.active_idx = internal_idx;
+                        });
                     }
                     true
                 }
                 KeyCode::Char('c') => {
                     let pty_system = native_pty_system();
-                    create_window(&*pty_system, app, None, None)?;
+                    create_window(&*pty_system, app, None, None, false)?;
                     true
                 }
                 KeyCode::Char('n') => {
@@ -611,10 +608,13 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> io::Result<bool> {
                     if let Mode::WindowChooser { selected: s, ref tree } = &app.mode {
                         let entry = &tree[*s];
                         if entry.is_current_session {
-                            // Same session: switch window directly
+                            // Same session: switch window directly. window_index is a
+                            // DISPLAY index (honors gaps); map it to a Vec position.
                             if let Some(wi) = entry.window_index {
-                                app.last_window_idx = app.active_idx;
-                                app.active_idx = wi;
+                                if let Some(pos) = app.win_pos(wi) {
+                                    app.last_window_idx = app.active_idx;
+                                    app.active_idx = pos;
+                                }
                             }
                         } else {
                             // Different session: set env and trigger switch
@@ -640,14 +640,11 @@ pub fn handle_key(app: &mut AppState, key: KeyEvent) -> io::Result<bool> {
                 KeyCode::Enter => {
                     if let Mode::WindowIndexPrompt { input } = &app.mode {
                         if let Ok(idx) = input.parse::<usize>() {
-                            if idx >= app.window_base_index {
-                                let internal_idx = idx - app.window_base_index;
-                                if internal_idx < app.windows.len() {
-                                    switch_with_copy_save(app, |app| {
-                                        app.last_window_idx = app.active_idx;
-                                        app.active_idx = internal_idx;
-                                    });
-                                }
+                            if let Some(internal_idx) = app.win_pos(idx) {
+                                switch_with_copy_save(app, |app| {
+                                    app.last_window_idx = app.active_idx;
+                                    app.active_idx = internal_idx;
+                                });
                             }
                         }
                     }
@@ -1797,7 +1794,12 @@ pub fn encode_key_event(key: &KeyEvent) -> Option<Vec<u8>> {
             format!("\x1b{}", c).into_bytes()
         }
         KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            let ctrl_char = (c as u8) & 0x1F;
+            // Use the tmux-parity control mapping so punctuation collapses to the
+            // correct C0 byte: C-/ -> 0x1f (^_), C-- (Ctrl+Shift+-) -> 0x1f, etc.
+            // The naive `c & 0x1f` mis-mapped these (e.g. '/' -> 0x0f ^O, issue
+            // #226) and broke neovim's Ctrl+/ comment-toggle under ConPTY
+            // terminals like Alacritty/WezTerm (issue #394).
+            let ctrl_char = ctrl_char_send_keys_byte(c).unwrap_or((c as u8) & 0x1F);
             vec![ctrl_char]
         }
         KeyCode::Char(c) if (c as u32) >= 0x01 && (c as u32) <= 0x1A => {
@@ -1818,11 +1820,19 @@ pub fn encode_key_event(key: &KeyEvent) -> Option<Vec<u8>> {
                 #[cfg(windows)]
                 {
                     let has_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                    let has_alt = key.modifiers.contains(KeyModifiers::ALT);
+                    let has_shift = key.modifiers.contains(KeyModifiers::SHIFT);
                     if !has_ctrl {
                         return Some(b"\x1b\r".to_vec());
                     }
+                    // Plain Ctrl+Enter: LF (0x0A), matching Windows Terminal and the
+                    // native VK_RETURN injection payload (#409).  This is the byte
+                    // fallback used only when native injection is unavailable.
+                    if has_ctrl && !has_alt && !has_shift {
+                        return Some(b"\n".to_vec());
+                    }
                 }
-                // Non-Windows or Ctrl combos: xterm modified-Enter: CSI 13 ; mod ~
+                // Non-Windows or other Ctrl combos: xterm modified-Enter: CSI 13 ; mod ~
                 format!("\x1b[13;{}~", m).into_bytes()
             } else {
                 b"\r".to_vec()
@@ -1887,6 +1897,43 @@ pub fn encode_key_event(key: &KeyEvent) -> Option<Vec<u8>> {
         _ => return None,
     };
     Some(encoded)
+}
+
+/// Map a CSI cursor key (`ESC [` A/B/C/D/H/F) to its SS3 form (`ESC O` x) when the
+/// target pane is in DECCKM application-cursor-keys mode; `None` keeps the CSI form.
+///
+/// Apps that enable application-cursor mode (via `ESC [ ? 1 h`), notably
+/// PowerShell/PSReadLine reached through an SSH pane, expect SS3 for unmodified
+/// arrows/Home/End and echo the raw escape when handed CSI instead. Local panes
+/// usually leave the mode off, so the mismatch only bites over SSH. Modified cursor
+/// keys stay xterm CSI (`ESC [ 1 ; mod x`); they are longer than 3 bytes, so the
+/// `len() == 3` guard skips them. tmux parity (`input_key`, `MODE_KCURSOR`).
+pub(crate) fn csi_cursor_to_ss3(seq: &[u8], app_cursor: bool) -> Option<[u8; 3]> {
+    if app_cursor
+        && seq.len() == 3
+        && seq[0] == 0x1b
+        && seq[1] == b'['
+        && matches!(seq[2], b'A' | b'B' | b'C' | b'D' | b'H' | b'F')
+    {
+        Some([0x1b, b'O', seq[2]])
+    } else {
+        None
+    }
+}
+
+/// Write a key's byte sequence to a pane, upgrading a CSI cursor key to its SS3
+/// form when the pane is in DECCKM application-cursor mode (see csi_cursor_to_ss3).
+/// The transform no-ops on every other sequence, so all named keys route through
+/// this uniformly. Does not flush; callers flush once after the write.
+pub(crate) fn write_key_seq(p: &mut crate::types::Pane, seq: &[u8]) {
+    use std::io::Write as _;
+    let app_cursor = p.term.lock()
+        .map(|t| t.screen().application_cursor())
+        .unwrap_or(false);
+    let _ = match csi_cursor_to_ss3(seq, app_cursor) {
+        Some(ss3) => p.writer.write_all(&ss3),
+        None => p.writer.write_all(seq),
+    };
 }
 
 /// A printable text keystroke on the INTERACTIVE input route (drives
@@ -1980,7 +2027,11 @@ pub fn forward_key_to_active(app: &mut AppState, key: KeyEvent) -> io::Result<()
             if ctrl {
                 let try_inject = |pane: &mut Pane| -> bool {
                     if let Some(pid) = pane.child_pid {
-                        crate::platform::mouse_inject::send_modified_key_event(pid, '\r', ctrl, alt, shift)
+                        // send_modified_enter_event injects VK_RETURN with the correct
+                        // modifier flags and (for plain Ctrl+Enter) an LF character
+                        // payload, matching Windows Terminal so VT/raw readers see LF
+                        // instead of CR (#409).
+                        crate::platform::mouse_inject::send_modified_enter_event(pid, ctrl, alt, shift)
                     } else {
                         false
                     }
@@ -1992,7 +2043,7 @@ pub fn forward_key_to_active(app: &mut AppState, key: KeyEvent) -> io::Result<()
                         match node {
                             Node::Leaf(p) if !p.dead => {
                                 if let Some(pid) = p.child_pid {
-                                    if !crate::platform::mouse_inject::send_modified_key_event(pid, '\r', ctrl, alt, shift) {
+                                    if !crate::platform::mouse_inject::send_modified_enter_event(pid, ctrl, alt, shift) {
                                         // Fallback: xterm CSI encoding for non-console apps
                                         let m: u8 = 1 + (shift as u8) + (alt as u8) * 2 + (ctrl as u8) * 4;
                                         let bytes = if m > 1 { format!("\x1b[13;{}~", m).into_bytes() } else { b"\r".to_vec() };
@@ -2928,6 +2979,19 @@ pub fn send_text_to_active(app: &mut AppState, text: &str) -> io::Result<()> {
         return Ok(());
     }
 
+    // A focused floating pane (tmux new-pane) receives input instead of the
+    // tiled active pane, while the layout keeps rendering underneath.
+    {
+        let win = &mut app.windows[app.active_idx];
+        if let Some(fi) = win.floating_focus {
+            if let Some(fp) = win.floating.get_mut(fi) {
+                let _ = fp.pane.writer.write_all(text.as_bytes());
+                let _ = fp.pane.writer.flush();
+                return Ok(());
+            }
+        }
+    }
+
     if app.sync_input {
         // Fan out to ALL panes in the current window
         let win = &mut app.windows[app.active_idx];
@@ -2961,40 +3025,65 @@ fn handle_copy_mode_char(app: &mut AppState, c: char) -> io::Result<()> {
         }
         return Ok(());
     }
-    // Handle find-char pending state (waiting for char after f/F/t/T)
+    // Handle find-char pending state (waiting for char after f/F/t/T).
+    // Consume any numeric prefix so e.g. "3fx" jumps to the 3rd 'x' (#413).
     if let Some(pending) = app.copy_find_char_pending.take() {
-        match pending {
-            0 => crate::copy_mode::find_char_forward(app, c),
-            1 => crate::copy_mode::find_char_backward(app, c),
-            2 => crate::copy_mode::find_char_to_forward(app, c),
-            3 => crate::copy_mode::find_char_to_backward(app, c),
-            _ => {}
+        let n = app.copy_count.take().unwrap_or(1);
+        for _ in 0..n {
+            match pending {
+                0 => crate::copy_mode::find_char_forward(app, c),
+                1 => crate::copy_mode::find_char_backward(app, c),
+                2 => crate::copy_mode::find_char_to_forward(app, c),
+                3 => crate::copy_mode::find_char_to_backward(app, c),
+                _ => {}
+            }
         }
         return Ok(());
     }
+    // Numeric prefix accumulation for vi-style motions (fixes #413). This path
+    // handles copy-mode chars arriving via send-text (the route the client uses
+    // for every plain printable key), which previously ignored counts entirely
+    // so "5j" moved a single line instead of five.
+    if c.is_ascii_digit() {
+        let digit = c.to_digit(10).unwrap() as usize;
+        if let Some(count) = app.copy_count {
+            // Extend the pending count: "1" then "2" -> 12 (cap at 9999).
+            app.copy_count = Some((count * 10 + digit).min(9999));
+            return Ok(());
+        } else if digit >= 1 {
+            // Start a new count with 1-9.
+            app.copy_count = Some(digit);
+            return Ok(());
+        }
+        // digit == 0 with no existing count -> fall through to the '0'
+        // line-start motion below.
+    }
+    // Any non-digit key consumes the pending count (default 1).
+    let n = app.copy_count.take().unwrap_or(1);
     match c {
         'q' | ']' | '\x1b' => {
             exit_copy_mode(app);
         }
-        'h' => { move_copy_cursor(app, -1, 0); }
-        'l' => { move_copy_cursor(app, 1, 0); }
-        'k' => { move_copy_cursor(app, 0, -1); }
-        'j' => { move_copy_cursor(app, 0, 1); }
+        'h' => { for _ in 0..n { move_copy_cursor(app, -1, 0); } }
+        'l' => { for _ in 0..n { move_copy_cursor(app, 1, 0); } }
+        'k' => { for _ in 0..n { move_copy_cursor(app, 0, -1); } }
+        'j' => { for _ in 0..n { move_copy_cursor(app, 0, 1); } }
         'g' => { scroll_to_top(app); }
         'G' => { scroll_to_bottom(app); }
-        'w' => { crate::copy_mode::move_word_forward(app); }
-        'b' => { crate::copy_mode::move_word_backward(app); }
-        'e' => { crate::copy_mode::move_word_end(app); }
-        'W' => { crate::copy_mode::move_word_forward_big(app); }
-        'B' => { crate::copy_mode::move_word_backward_big(app); }
-        'E' => { crate::copy_mode::move_word_end_big(app); }
+        'w' => { for _ in 0..n { crate::copy_mode::move_word_forward(app); } }
+        'b' => { for _ in 0..n { crate::copy_mode::move_word_backward(app); } }
+        'e' => { for _ in 0..n { crate::copy_mode::move_word_end(app); } }
+        'W' => { for _ in 0..n { crate::copy_mode::move_word_forward_big(app); } }
+        'B' => { for _ in 0..n { crate::copy_mode::move_word_backward_big(app); } }
+        'E' => { for _ in 0..n { crate::copy_mode::move_word_end_big(app); } }
         'H' => { crate::copy_mode::move_to_screen_top(app); }
         'M' => { crate::copy_mode::move_to_screen_middle(app); }
         'L' => { crate::copy_mode::move_to_screen_bottom(app); }
-        'f' => { app.copy_find_char_pending = Some(0); }
-        'F' => { app.copy_find_char_pending = Some(1); }
-        't' => { app.copy_find_char_pending = Some(2); }
-        'T' => { app.copy_find_char_pending = Some(3); }
+        // Preserve the count so e.g. "3fx" finds the 3rd 'x' (consumed above).
+        'f' => { app.copy_find_char_pending = Some(0); app.copy_count = Some(n); }
+        'F' => { app.copy_find_char_pending = Some(1); app.copy_count = Some(n); }
+        't' => { app.copy_find_char_pending = Some(2); app.copy_count = Some(n); }
+        'T' => { app.copy_find_char_pending = Some(3); app.copy_count = Some(n); }
         'D' => { crate::copy_mode::copy_end_of_line(app)?; exit_copy_mode(app); }
         '0' => { crate::copy_mode::move_to_line_start(app); }
         '$' => { crate::copy_mode::move_to_line_end(app); }
@@ -3255,22 +3344,22 @@ pub fn send_key_to_active(app: &mut AppState, k: &str) -> io::Result<()> {
     fn write_named_key_to_pane(p: &mut crate::types::Pane, k: &str) {
         use std::io::Write as _;
         match k {
-            "enter" => { let _ = write!(p.writer, "\r"); }
-            "tab" => { let _ = write!(p.writer, "\t"); }
-            "btab" | "backtab" => { let _ = write!(p.writer, "\x1b[Z"); }
-            "backspace" => { let _ = p.writer.write_all(&[0x7F]); }
-            "delete" => { let _ = write!(p.writer, "\x1b[3~"); }
-            "esc" => { let _ = write!(p.writer, "\x1b"); }
-            "left" => { let _ = write!(p.writer, "\x1b[D"); }
-            "right" => { let _ = write!(p.writer, "\x1b[C"); }
-            "up" => { let _ = write!(p.writer, "\x1b[A"); }
-            "down" => { let _ = write!(p.writer, "\x1b[B"); }
-            "pageup" => { let _ = write!(p.writer, "\x1b[5~"); }
-            "pagedown" => { let _ = write!(p.writer, "\x1b[6~"); }
-            "home" => { let _ = write!(p.writer, "\x1b[H"); }
-            "end" => { let _ = write!(p.writer, "\x1b[F"); }
-            "insert" => { let _ = write!(p.writer, "\x1b[2~"); }
-            "space" => { let _ = write!(p.writer, " "); }
+            "enter" => write_key_seq(p, b"\r"),
+            "tab" => write_key_seq(p, b"\t"),
+            "btab" | "backtab" => write_key_seq(p, b"\x1b[Z"),
+            "backspace" => write_key_seq(p, b"\x7f"),
+            "delete" => write_key_seq(p, b"\x1b[3~"),
+            "esc" => write_key_seq(p, b"\x1b"),
+            "up" => write_key_seq(p, b"\x1b[A"),
+            "down" => write_key_seq(p, b"\x1b[B"),
+            "right" => write_key_seq(p, b"\x1b[C"),
+            "left" => write_key_seq(p, b"\x1b[D"),
+            "home" => write_key_seq(p, b"\x1b[H"),
+            "end" => write_key_seq(p, b"\x1b[F"),
+            "pageup" => write_key_seq(p, b"\x1b[5~"),
+            "pagedown" => write_key_seq(p, b"\x1b[6~"),
+            "insert" => write_key_seq(p, b"\x1b[2~"),
+            "space" => write_key_seq(p, b" "),
             s if s.starts_with("f") && s.len() >= 2 && s.len() <= 3 => {
                 if let Ok(n) = s[1..].parse::<u8>() {
                     let seq = match n {
@@ -3324,9 +3413,51 @@ pub fn send_key_to_active(app: &mut AppState, k: &str) -> io::Result<()> {
                     let _ = p.writer.write_all(&[ctrl_char]);
                 }
             }
+            // Ctrl+Shift+<punctuation/digit> that collapses to a single C0 byte.
+            // ConPTY terminals (Alacritty, WezTerm) deliver Ctrl+/ as VK_OEM_MINUS
+            // with Ctrl+Shift, so the client forwards it as "C-S--".  That must
+            // reach the child as 0x1f (^_) — identical to Ctrl+_ and to tmux — so
+            // neovim's Ctrl+/ comment-toggle fires.  Before this branch, "C-S--"
+            // matched neither the alphabetic C-S- arm nor the len==3 C- arm and
+            // was silently dropped (issue #394).  No native KEY_EVENT injection:
+            // the raw byte is enough (ConPTY reconstructs the key) and injecting
+            // both would double-deliver (issue #363).
+            s if (s.starts_with("C-S-") || s.starts_with("c-s-"))
+                && s.chars().count() == 5
+                && s.chars().nth(4).map_or(false, |c| !c.is_ascii_alphabetic()) =>
+            {
+                let c = s.chars().nth(4).unwrap();
+                if let Some(byte) = ctrl_char_send_keys_byte(c) {
+                    let _ = p.writer.write_all(&[byte]);
+                    let _ = p.writer.flush();
+                }
+            }
+            // Ctrl+Break (issue #454).  The attached client traps the Ctrl+Break
+            // console signal — which Windows never delivers as a keystroke — and
+            // forwards it here as `send-key C-Break` so it interrupts the running
+            // program instead of tearing down the client / session.
+            //
+            // We deliver a GENUINE CTRL_BREAK_EVENT to the pane's ConPTY child,
+            // exactly like Windows Terminal.  Ctrl+Break exists to stop a program
+            // that *ignores* Ctrl+C, so the old Ctrl+C path (raw 0x03 + a
+            // CTRL_C_EVENT) was not enough — a Ctrl+C-immune program survived it.
+            // Attaching to the child's console places us in its process group and
+            // the broadcast reaches the child (proven to kill a Ctrl+C-immune
+            // program); the server survives via its own CTRL_BREAK-surviving
+            // console handler.  See platform::mouse_inject::send_ctrl_break_event.
+            "break" | "Break" | "C-Break" | "c-break" | "C-break" => {
+                #[cfg(windows)]
+                if let Some(pid) = p.child_pid {
+                    crate::platform::mouse_inject::send_ctrl_break_event(pid, false);
+                }
+            }
             s if s.starts_with("C-") && s.len() == 3 => {
                 let c = s.chars().nth(2).unwrap_or('c');
-                let ctrl_char = (c.to_ascii_lowercase() as u8) & 0x1F;
+                // tmux-parity mapping so C-/ -> 0x1f (^_), not the naive '/' & 0x1f
+                // == 0x0f (^O) collision with C-o (issue #226/#394).  Letters keep
+                // their usual byte (a->0x01 …), so Ctrl+<letter> is unaffected.
+                let ctrl_char = ctrl_char_send_keys_byte(c)
+                    .unwrap_or((c.to_ascii_lowercase() as u8) & 0x1F);
                 // Always write the raw control byte so ConPTY can generate
                 // console control events (e.g. CTRL_C_EVENT for \x03).
                 // Raw bytes do NOT start with \x1b so they never corrupt
@@ -3397,9 +3528,11 @@ pub fn send_key_to_active(app: &mut AppState, k: &str) -> io::Result<()> {
                 let has_ctrl = upper.contains("C-");
                 let has_alt = upper.contains("M-");
                 let injected = if has_ctrl {
-                    // Only use native injection for Ctrl combos.
+                    // Only use native injection for Ctrl combos.  For plain
+                    // Ctrl+Enter this carries an LF payload (#409); Ctrl+Shift /
+                    // Ctrl+Alt keep CR.
                     if let Some(pid) = p.child_pid {
-                        crate::platform::mouse_inject::send_modified_key_event(pid, '\r', has_ctrl, has_alt, has_shift)
+                        crate::platform::mouse_inject::send_modified_enter_event(pid, has_ctrl, has_alt, has_shift)
                     } else {
                         false
                     }
@@ -3407,11 +3540,14 @@ pub fn send_key_to_active(app: &mut AppState, k: &str) -> io::Result<()> {
                     false
                 };
                 if !injected {
-                    if (has_shift || has_alt) && !has_ctrl {
+                    if has_ctrl && !has_shift && !has_alt {
+                        // Fallback: plain Ctrl+Enter is LF, matching WT (#409).
+                        let _ = p.writer.write_all(b"\n");
+                    } else if (has_shift || has_alt) && !has_ctrl {
                         // Fallback: ESC + CR for VT-native apps (Claude Code, etc.)
                         let _ = p.writer.write_all(b"\x1b\r");
                     } else {
-                        // Ctrl+Enter and other combos: CSI encoding
+                        // Ctrl+Shift/Ctrl+Alt+Enter and other combos: CSI encoding
                         if let Some(seq) = parse_modified_special_key(s) {
                             let _ = p.writer.write_all(seq.as_bytes());
                         }
@@ -3426,6 +3562,18 @@ pub fn send_key_to_active(app: &mut AppState, k: &str) -> io::Result<()> {
             _ => {}
         }
         let _ = p.writer.flush();
+    }
+
+    // A focused floating pane (tmux new-pane) receives the key instead of the
+    // tiled active pane.
+    {
+        let win = &mut app.windows[app.active_idx];
+        if let Some(fi) = win.floating_focus {
+            if let Some(fp) = win.floating.get_mut(fi) {
+                write_named_key_to_pane(&mut fp.pane, k);
+                return Ok(());
+            }
+        }
     }
 
     // Distribute the key to all panes (sync) or just the active pane.
@@ -3458,6 +3606,10 @@ mod tests;
 mod tests_issue226_ctrl_slash;
 
 #[cfg(test)]
+#[path = "../tests-rs/test_issue394_ctrl_slash_conpty.rs"]
+mod tests_issue394_ctrl_slash_conpty;
+
+#[cfg(test)]
 #[path = "../tests-rs/test_issue284_pageup_wsl.rs"]
 mod tests_issue284_pageup_wsl;
 
@@ -3468,3 +3620,7 @@ mod tests_pane_last_text_input;
 #[cfg(test)]
 #[path = "../tests-rs/test_pane_last_special_key.rs"]
 mod tests_pane_last_special_key;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue413_copy_count.rs"]
+mod tests_issue413_copy_count;

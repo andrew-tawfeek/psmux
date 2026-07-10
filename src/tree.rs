@@ -413,7 +413,7 @@ pub fn get_split_mut<'a>(node: &'a mut Node, path: &Vec<usize>) -> Option<&'a mu
 /// - `newly_dead_count` tracks panes that transitioned alive→dead in this call
 ///   (remain-on-exit case), so callers can fire hooks even when the tree shape
 ///   doesn't change.
-pub fn prune_exited(n: Node, remain_on_exit: bool) -> (Option<Node>, usize) {
+pub fn prune_exited(n: Node, remain_on_exit: bool, kill_descendants: bool) -> (Option<Node>, usize) {
     match n {
         Node::Leaf(mut p) => {
             if p.dead { return (Some(Node::Leaf(p)), 0); }
@@ -427,9 +427,13 @@ pub fn prune_exited(n: Node, remain_on_exit: bool) -> (Option<Node>, usize) {
                         // (backgrounded child processes) before dropping the pane.
                         // Closing the ConPTY alone does NOT terminate grandchildren,
                         // so without this they leak. Mirrors the explicit kill-pane
-                        // path (pane.rs:466) and is exactly the reaper case that
-                        // kill_process_tree documents.
-                        crate::platform::process_kill::kill_process_tree(&mut p.child);
+                        // path and the reaper case kill_process_tree documents.
+                        // `set -g @kill-descendants off` opts out, restoring
+                        // tmux-on-Unix survival for deliberately backgrounded
+                        // processes (see AppState::kill_descendants_on_exit).
+                        if kill_descendants {
+                            crate::platform::process_kill::kill_process_tree(&mut p.child);
+                        }
                         (None, 0)
                     }
                 }
@@ -441,7 +445,7 @@ pub fn prune_exited(n: Node, remain_on_exit: bool) -> (Option<Node>, usize) {
             let mut new_sizes: Vec<u16> = Vec::new();
             let mut newly_dead = 0;
             for (i, child) in children.into_iter().enumerate() {
-                let (pruned, dead_count) = prune_exited(child, remain_on_exit);
+                let (pruned, dead_count) = prune_exited(child, remain_on_exit, kill_descendants);
                 newly_dead += dead_count;
                 if let Some(c) = pruned {
                     new_children.push(c);
@@ -532,6 +536,87 @@ fn collect_leaf_paths(node: &Node, path: &mut Vec<usize>, out: &mut Vec<(usize, 
                 path.pop();
             }
         }
+    }
+}
+
+/// Return the tree path of the pane at positional index `pos` (DFS order).
+pub fn path_by_position(node: &Node, pos: usize) -> Option<Vec<usize>> {
+    let mut out: Vec<(usize, Vec<usize>)> = Vec::new();
+    collect_leaf_paths(node, &mut Vec::new(), &mut out);
+    out.get(pos).map(|(_, p)| p.clone())
+}
+
+/// Get a mutable reference to the node at `path` (following Split children).
+pub fn node_at_mut<'a>(node: &'a mut Node, path: &[usize]) -> Option<&'a mut Node> {
+    let mut cur = node;
+    for &idx in path {
+        match cur {
+            Node::Split { children, .. } => { cur = children.get_mut(idx)?; }
+            Node::Leaf(_) => return None,
+        }
+    }
+    Some(cur)
+}
+
+/// Swap the two subtrees located at `a` and `b` within `root`.
+/// Returns true on success.  The paths must be distinct and neither may be a
+/// prefix of the other — which always holds for two distinct leaf paths.
+/// The split `sizes` are untouched, so only the pane *contents* change slots.
+pub fn swap_nodes(root: &mut Node, a: &[usize], b: &[usize]) -> bool {
+    if a == b || a.is_empty() || b.is_empty() { return false; }
+    let min = a.len().min(b.len());
+    if a[..min] == b[..min] { return false; } // one path is an ancestor of the other
+    let pa = match node_at_mut(root, a) { Some(n) => n as *mut Node, None => return false };
+    let pb = match node_at_mut(root, b) { Some(n) => n as *mut Node, None => return false };
+    if pa == pb { return false; }
+    // SAFETY: `pa` and `pb` point to distinct, non-overlapping nodes (the paths
+    // are distinct and neither is a prefix of the other), so the swap cannot
+    // create aliasing.
+    unsafe { std::ptr::swap(pa, pb); }
+    true
+}
+
+#[cfg(test)]
+mod swap_node_tests {
+    use crate::types::{Node, LayoutKind};
+    // Use empty Splits as distinguishable markers (avoids constructing a Pane).
+    fn marker(n: u16) -> Node {
+        Node::Split { kind: LayoutKind::Vertical, sizes: vec![n], children: vec![] }
+    }
+    fn sz(n: &Node) -> Vec<u16> {
+        match n { Node::Split { sizes, .. } => sizes.clone(), _ => vec![] }
+    }
+    #[test]
+    fn swap_nonsibling_positions() {
+        // H[ A(10), V[ B(20), C(30) ] ] ; swap [0] <-> [1,1]
+        let mut root = Node::Split { kind: LayoutKind::Horizontal, sizes: vec![1, 1], children: vec![
+            marker(10),
+            Node::Split { kind: LayoutKind::Vertical, sizes: vec![1, 1], children: vec![marker(20), marker(30)] },
+        ]};
+        assert!(super::swap_nodes(&mut root, &[0], &[1, 1]));
+        if let Node::Split { children, .. } = &root {
+            assert_eq!(sz(&children[0]), vec![30], "slot [0] should now hold C(30)");
+            if let Node::Split { children: c2, .. } = &children[1] {
+                assert_eq!(sz(&c2[0]), vec![20], "B(20) unchanged");
+                assert_eq!(sz(&c2[1]), vec![10], "slot [1,1] should now hold A(10)");
+            } else { panic!("expected inner split"); }
+        } else { panic!("expected split"); }
+    }
+    #[test]
+    fn swap_siblings() {
+        let mut root = Node::Split { kind: LayoutKind::Horizontal, sizes: vec![1, 1], children: vec![marker(1), marker(2)] };
+        assert!(super::swap_nodes(&mut root, &[0], &[1]));
+        if let Node::Split { children, .. } = &root {
+            assert_eq!(sz(&children[0]), vec![2]);
+            assert_eq!(sz(&children[1]), vec![1]);
+        } else { panic!(); }
+    }
+    #[test]
+    fn swap_rejects_invalid() {
+        let mut root = Node::Split { kind: LayoutKind::Horizontal, sizes: vec![1], children: vec![marker(1)] };
+        assert!(!super::swap_nodes(&mut root, &[0], &[0]));    // identical paths
+        assert!(!super::swap_nodes(&mut root, &[], &[0]));     // empty path
+        assert!(!super::swap_nodes(&mut root, &[0], &[0, 0])); // ancestor/descendant
     }
 }
 
@@ -781,6 +866,7 @@ fn has_any_exited(node: &mut Node) -> bool {
 
 pub fn reap_children(app: &mut AppState) -> io::Result<(bool, bool, bool)> {
     let remain = app.remain_on_exit;
+    let kill_descendants = app.kill_descendants_on_exit();
     let mut any_pruned = false;
     let mut any_newly_dead = false;
     for i in (0..app.windows.len()).rev() {
@@ -791,7 +877,7 @@ pub fn reap_children(app: &mut AppState) -> io::Result<(bool, bool, bool)> {
         let leaves_before = count_panes(&app.windows[i].root);
         let active_pane_id = get_active_pane_id(&app.windows[i].root, &app.windows[i].active_path);
         let root = std::mem::replace(&mut app.windows[i].root, Node::Split { kind: LayoutKind::Horizontal, sizes: vec![], children: vec![] });
-        let (pruned_result, newly_dead_count) = prune_exited(root, remain);
+        let (pruned_result, newly_dead_count) = prune_exited(root, remain, kill_descendants);
         if newly_dead_count > 0 {
             any_newly_dead = true;
         }
@@ -822,6 +908,7 @@ pub fn reap_children(app: &mut AppState) -> io::Result<(bool, bool, bool)> {
             }
             None => {
                 app.windows.remove(i);
+                app.on_window_removed(i);
                 any_pruned = true;
                 // Adjust active_idx after removing a window
                 let _old = app.active_idx;

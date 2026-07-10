@@ -391,13 +391,23 @@ pub fn install_console_ctrl_handler() {
         fn SetConsoleCtrlHandler(handler: Option<HandlerRoutine>, add: i32) -> i32;
     }
 
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
     const CTRL_CLOSE_EVENT: u32 = 2;
     const CTRL_LOGOFF_EVENT: u32 = 5;
     const CTRL_SHUTDOWN_EVENT: u32 = 6;
 
     unsafe extern "system" fn handler(ctrl_type: u32) -> i32 {
         match ctrl_type {
-            CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT => 1,
+            // Never let a Ctrl+C / Ctrl+Break signal terminate the server — that
+            // would tear down every session at once.  When psmux relays such a
+            // signal to a pane's child it briefly AttachConsole()s to the child's
+            // console, which places the server in that console's process group;
+            // a GenerateConsoleCtrlEvent(_, 0) broadcast would then kill the
+            // server itself.  SetConsoleCtrlHandler(None,1) only suppresses
+            // Ctrl+C, so Ctrl+Break needs this explicit survival (issue #454).
+            CTRL_C_EVENT | CTRL_BREAK_EVENT
+            | CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT => 1,
             _ => 0,
         }
     }
@@ -410,6 +420,74 @@ pub fn install_console_ctrl_handler() {
 #[cfg(not(windows))]
 pub fn install_console_ctrl_handler() {
     // No-op on non-Windows platforms
+}
+
+/// Set true by the client's console-control handler when a Ctrl+Break signal
+/// is trapped, drained by the client's main loop.  (issue #454)
+#[cfg(windows)]
+static CLIENT_CTRL_BREAK_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Install a console control handler on the ATTACHED CLIENT so Ctrl+Break
+/// interrupts the pane's foreground program instead of killing the client and
+/// detaching the still-running session (issue #454).
+///
+/// Ctrl+Break is ALWAYS delivered as a CTRL_BREAK_EVENT console signal — it
+/// cannot be read as a keystroke even in raw mode — so crossterm's key loop
+/// never sees it.  With no handler installed the OS default terminates the
+/// client, which is exactly the reported bug: the session survives on the
+/// server while the attached window vanishes.  We trap the signal, return TRUE
+/// to stay alive, and flag the main loop to forward a `send-key C-Break` to the
+/// server, which interrupts the pane's foreground program via the reliable
+/// Ctrl+C path (a real CTRL_BREAK_EVENT cannot be relayed into a ConPTY child).
+/// A stray CTRL_C signal (rare in raw mode, where Ctrl+C arrives as a keystroke)
+/// is likewise swallowed so it can never kill the client.
+#[cfg(windows)]
+pub fn install_client_console_ctrl_handler() {
+    use std::sync::atomic::Ordering;
+    type HandlerRoutine = unsafe extern "system" fn(u32) -> i32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(handler: Option<HandlerRoutine>, add: i32) -> i32;
+    }
+
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
+
+    unsafe extern "system" fn handler(ctrl_type: u32) -> i32 {
+        match ctrl_type {
+            CTRL_BREAK_EVENT => {
+                CLIENT_CTRL_BREAK_PENDING.store(true, Ordering::SeqCst);
+                1
+            }
+            // Never let a stray Ctrl+C signal terminate the client; normal
+            // Ctrl+C is already handled via the keystroke path.
+            CTRL_C_EVENT => 1,
+            // Close / logoff / shutdown: let the OS proceed with cleanup.
+            _ => 0,
+        }
+    }
+
+    unsafe {
+        SetConsoleCtrlHandler(Some(handler), 1);
+    }
+}
+
+/// Returns true exactly once per trapped Ctrl+Break signal.  (issue #454)
+#[cfg(windows)]
+pub fn take_client_ctrl_break() -> bool {
+    CLIENT_CTRL_BREAK_PENDING.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(not(windows))]
+pub fn install_client_console_ctrl_handler() {
+    // No-op on non-Windows platforms
+}
+
+#[cfg(not(windows))]
+pub fn take_client_ctrl_break() -> bool {
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -1266,6 +1344,102 @@ pub mod mouse_inject {
         }
     }
 
+    /// Send a genuine CTRL_BREAK_EVENT to the pane's ConPTY child (issue #454).
+    ///
+    /// Ctrl+Break exists precisely to stop a program that ignores Ctrl+C, so it
+    /// must deliver a REAL break signal — not the Ctrl+C path a program can trap
+    /// and swallow.  We briefly FreeConsole()/AttachConsole() onto the child's
+    /// hidden ConPTY console and broadcast CTRL_BREAK_EVENT to process group 0,
+    /// exactly what a terminal emulator does when the user presses Ctrl+Break.
+    ///
+    /// This DOES reach the ConPTY child: attaching to the child's console places
+    /// us in its process group, and the broadcast reaches every process on it
+    /// (proven to kill a Ctrl+C-immune program while the session survives). The
+    /// temporarily-attached server survives because its own process-wide console
+    /// control handler returns TRUE for CTRL_BREAK_EVENT (see
+    /// `install_console_ctrl_handler`).
+    ///
+    /// Unlike Ctrl+C there is no copy-vs-interrupt negotiation: Ctrl+Break is an
+    /// unconditional break in a native console, so we deliver it regardless of
+    /// the foreground app's console input mode — its delivery is not gated by
+    /// ENABLE_PROCESSED_INPUT.
+    pub fn send_ctrl_break_event(child_pid: u32, reattach: bool) -> bool {
+        const CTRL_BREAK_EVENT: u32 = 1;
+
+        type HandlerRoutine = unsafe extern "system" fn(u32) -> i32;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetConsoleCtrlHandler(
+                handler: Option<HandlerRoutine>,
+                add: i32,
+            ) -> i32;
+            fn GenerateConsoleCtrlEvent(
+                ctrl_event: u32,
+                process_group_id: u32,
+            ) -> i32;
+        }
+
+        fn log(msg: &str) {
+            debug_log(&format!("ctrl_break: {}", msg));
+        }
+
+        // A handler that SURVIVES both Ctrl+C and Ctrl+Break.  We attach to the
+        // child's console and broadcast CTRL_BREAK to group 0, which also targets
+        // us (the server) since we are momentarily on that console.  Returning
+        // TRUE for CTRL_BREAK_EVENT is what keeps the server — and therefore every
+        // other session — alive through our own broadcast.  Registered AFTER
+        // AttachConsole and torn down immediately after, exactly like a terminal
+        // emulator's Ctrl+Break sender.  (The startup handler alone did not
+        // protect the server here; a freshly-registered handler does.)
+        unsafe extern "system" fn survive_break(ctrl_type: u32) -> i32 {
+            match ctrl_type {
+                0 | 1 => 1, // CTRL_C_EVENT | CTRL_BREAK_EVENT -> handled, survive
+                _ => 0,
+            }
+        }
+
+        unsafe {
+            let had_console = reattach && GetConsoleWindow() != 0;
+
+            FreeConsole();
+
+            log(&format!("called: pid={} reattach={} had_console={}", child_pid, reattach, had_console));
+
+            if AttachConsole(child_pid) == 0 {
+                let err = GetLastError();
+                log(&format!("AttachConsole({}) FAILED err={}", child_pid, err));
+                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                return false;
+            }
+
+            // Install the survive-break handler now that we share the child's
+            // console, so the broadcast below cannot terminate the server.
+            SetConsoleCtrlHandler(Some(survive_break), 1);
+
+            let ok = GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0);
+            let err = GetLastError();
+            log(&format!("GenerateConsoleCtrlEvent(CTRL_BREAK) => ok={} err={}", ok, err));
+
+            // GenerateConsoleCtrlEvent dispatches asynchronously via a system
+            // thread pool.  Sleep while still attached AND still protected so the
+            // signal propagates through the console subsystem before we detach.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+
+            // Detach from the child's console first, then remove our temporary
+            // handler so a late async break can only target processes that remain
+            // on the console.  The server's permanent startup handler remains.
+            FreeConsole();
+            SetConsoleCtrlHandler(Some(survive_break), 0);
+
+            if had_console {
+                AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+
+            ok != 0
+        }
+    }
+
     pub fn char_to_vk(ch: char) -> u16 {
         match ch {
             '\x1b' => 0x1B,  // VK_ESCAPE — VkKeyScanW returns -1 for non-printable
@@ -1507,6 +1681,14 @@ pub mod mouse_inject {
             // MAPVK_VK_TO_VSC = 0
             let scan = MapVirtualKeyW(VK_RETURN as u32, 0) as u16;
 
+            // Plain Ctrl+Enter carries LF (0x0A) as the character payload, matching
+            // Windows Terminal's regular input encoder (TerminalInput::_encodeRegular).
+            // The VK_RETURN + LEFT_CTRL metadata is preserved so Console-API readers
+            // (PSReadLine) still see Ctrl+Enter, while VT/raw stdin readers (Node/libuv
+            // apps like pi, Claude Code) receive LF instead of CR (#409).  Shift/Alt
+            // Enter variants keep CR to preserve their existing behavior.
+            let u_char = if ctrl && !alt && !shift { '\n' as u16 } else { '\r' as u16 };
+
             let records = [
                 KEY_INPUT_RECORD {
                     event_type: KEY_EVENT,
@@ -1516,7 +1698,7 @@ pub mod mouse_inject {
                         repeat_count: 1,
                         virtual_key_code: VK_RETURN,
                         virtual_scan_code: scan,
-                        u_char: '\r' as u16,
+                        u_char,
                         control_key_state: flags,
                     },
                 },
@@ -1528,7 +1710,7 @@ pub mod mouse_inject {
                         repeat_count: 1,
                         virtual_key_code: VK_RETURN,
                         virtual_scan_code: scan,
-                        u_char: '\r' as u16,
+                        u_char,
                         control_key_state: flags,
                     },
                 },
@@ -1542,8 +1724,8 @@ pub mod mouse_inject {
                 &mut written,
             );
 
-            debug_log(&format!("send_modified_enter_event: pid={} ctrl={} alt={} shift={} scan=0x{:02X} flags=0x{:04X} => ok={} written={}",
-                child_pid, ctrl, alt, shift, scan, flags, result != 0, written));
+            debug_log(&format!("send_modified_enter_event: pid={} ctrl={} alt={} shift={} scan=0x{:02X} u_char=0x{:04X} flags=0x{:04X} => ok={} written={}",
+                child_pid, ctrl, alt, shift, scan, u_char, flags, result != 0, written));
 
             CloseHandle(handle);
             FreeConsole();
@@ -1563,6 +1745,7 @@ pub mod mouse_inject {
     pub fn send_vt_sequence(_pid: u32, _sequence: &[u8]) -> bool { false }
     pub fn query_vti_enabled(_pid: u32) -> Option<bool> { None }
     pub fn send_ctrl_c_event(_pid: u32, _reattach: bool) -> bool { false }
+    pub fn send_ctrl_break_event(_pid: u32, _reattach: bool) -> bool { false }
     pub fn query_mouse_input_enabled(_pid: u32) -> Option<bool> { None }
     pub fn send_bracketed_paste(_pid: u32, _text: &str, _bracket: bool) -> bool { false }
     pub fn send_modified_key_event(_pid: u32, _ch: char, _ctrl: bool, _alt: bool, _shift: bool) -> bool { false }
@@ -1597,6 +1780,14 @@ pub mod process_kill {
         sz_exe_file: [u16; 260],
     }
 
+    #[allow(non_snake_case)]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FILETIME {
+        dwLowDateTime: u32,
+        dwHighDateTime: u32,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> isize;
@@ -1605,6 +1796,55 @@ pub mod process_kill {
         fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
         fn TerminateProcess(h_process: isize, exit_code: u32) -> i32;
         fn CloseHandle(handle: isize) -> i32;
+        fn GetProcessTimes(
+            h_process: isize,
+            lp_creation: *mut FILETIME,
+            lp_exit: *mut FILETIME,
+            lp_kernel: *mut FILETIME,
+            lp_user: *mut FILETIME,
+        ) -> i32;
+        fn GetSystemTimeAsFileTime(lp: *mut FILETIME);
+    }
+
+    #[inline]
+    fn filetime_to_u64(ft: FILETIME) -> u64 {
+        ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+    }
+
+    /// Current system time as a 64-bit FILETIME (100ns ticks since 1601).
+    /// Used as the "cutoff" for PID-reuse detection: any process whose
+    /// creation time is LATER than the cutoff captured just before our
+    /// snapshot cannot be a process we enumerated, so it must be a reused PID.
+    fn now_filetime() -> u64 {
+        unsafe {
+            let mut ft = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            GetSystemTimeAsFileTime(&mut ft);
+            filetime_to_u64(ft)
+        }
+    }
+
+    /// Read a process's creation time (FILETIME) by PID. Returns None if the
+    /// process cannot be opened or queried (already gone, or a different
+    /// security context). The handle is opened with QUERY_LIMITED_INFORMATION
+    /// which succeeds for same-user processes.
+    fn process_creation_filetime(pid: u32) -> Option<u64> {
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h == 0 || h == INVALID_HANDLE {
+                return None;
+            }
+            let mut creation = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let ok = GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user);
+            CloseHandle(h);
+            if ok == 0 {
+                return None;
+            }
+            Some(filetime_to_u64(creation))
+        }
     }
 
     /// Collect all descendant PIDs of `root_pid` (children, grandchildren, etc.).
@@ -1645,8 +1885,31 @@ pub mod process_kill {
         descendants
     }
 
-    /// Force-terminate a single process by PID.
-    fn terminate_pid(pid: u32) {
+    /// Force-terminate a single process by PID, but ONLY if its creation time is
+    /// no later than `max_creation_ft` (issue #447 PID-reuse guard).
+    ///
+    /// The caller captures `max_creation_ft` (via `now_filetime()`) immediately
+    /// BEFORE taking the process snapshot that identified `pid`. Any process
+    /// that was legitimately enumerated in that snapshot must have been created
+    /// at or before the cutoff. If the PID has since been reused by an unrelated
+    /// process, that new process was created AFTER the cutoff, so its creation
+    /// time exceeds `max_creation_ft` and we refuse to terminate it.
+    ///
+    /// Pass `u64::MAX` to disable the guard (unconditional kill) for callers that
+    /// terminate a process they hold a first-class reference to rather than a
+    /// snapshot-derived PID.
+    fn terminate_pid(pid: u32, max_creation_ft: u64) {
+        // PID-reuse guard: verify identity by creation time before killing.
+        if max_creation_ft != u64::MAX {
+            match process_creation_filetime(pid) {
+                // Created after our snapshot cutoff -> PID was reused. Do NOT kill.
+                Some(created) if created > max_creation_ft => return,
+                // Could not confirm identity (gone / foreign context). Skip to
+                // stay on the safe side of the false-kill race.
+                None => return,
+                _ => {}
+            }
+        }
         unsafe {
             let h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_INFORMATION, 0, pid);
             if h != 0 && h != INVALID_HANDLE {
@@ -1696,7 +1959,10 @@ pub mod process_kill {
         if let Some(ppid) = current_parent_pid() {
             // Sanity check: don't terminate PID 0 / 4 (System / kernel).
             if ppid == 0 || ppid == 4 { return false; }
-            terminate_pid(ppid);
+            // detach-client -P intentionally targets the caller's own parent
+            // shell; there is no snapshot cutoff to verify against, so kill
+            // unconditionally (u64::MAX disables the PID-reuse guard).
+            terminate_pid(ppid, u64::MAX);
             true
         } else {
             false
@@ -1715,14 +1981,30 @@ pub mod process_kill {
         let pid = super::mouse_inject::get_child_pid(child.as_ref());
 
         if let Some(root_pid) = pid {
-            // Collect all descendants, kill them leaf-first (reverse order)
-            let mut descs = collect_descendants(root_pid);
-            descs.reverse();
-            for &dpid in &descs {
-                terminate_pid(dpid);
+            // root is still alive here (we just read its PID from the live child
+            // handle), so its creation time is <= this cutoff. Used to guard the
+            // root PID-kill below against reuse.
+            let entry_cutoff = now_filetime();
+            // Sweep descendants leaf-first. We run the sweep TWICE: the second
+            // pass (a fresh snapshot) catches children the tree spawned AFTER
+            // the first snapshot but before we tore it down (issue #447 race #2
+            // "missed children"). Each pass captures its own creation-time
+            // cutoff BEFORE snapshotting so the PID-reuse guard in terminate_pid
+            // rejects any PID reused by a process created after that snapshot.
+            for _ in 0..2 {
+                let cutoff = now_filetime();
+                let mut descs = collect_descendants(root_pid);
+                if descs.is_empty() {
+                    break;
+                }
+                descs.reverse();
+                for &dpid in &descs {
+                    terminate_pid(dpid, cutoff);
+                }
             }
-            // Kill the root process
-            terminate_pid(root_pid);
+            // Kill the root process last. Its PID also gets the reuse guard,
+            // gated on the entry cutoff captured while root was still alive.
+            terminate_pid(root_pid, entry_cutoff);
         }
 
         // Fallback: tell portable_pty to kill the direct child process.
@@ -1740,6 +2022,12 @@ pub mod process_kill {
             .map(|c| super::mouse_inject::get_child_pid(c.as_ref()))
             .collect();
 
+        // Capture the reuse-guard cutoff BEFORE taking the snapshot: every PID
+        // enumerated below was created at or before this instant, so any PID
+        // reused by a process created afterwards is rejected by terminate_pid
+        // (issue #447 PID-reuse guard).
+        let cutoff = now_filetime();
+
         // Take ONE process snapshot for all trees
         let entries = snapshot_process_table();
 
@@ -1749,9 +2037,9 @@ pub mod process_kill {
                 let mut descs = collect_descendants_from_table(&entries, *root_pid);
                 descs.reverse();
                 for &dpid in &descs {
-                    terminate_pid(dpid);
+                    terminate_pid(dpid, cutoff);
                 }
-                terminate_pid(*root_pid);
+                terminate_pid(*root_pid, cutoff);
             }
             let _ = children[i].kill();
         }
@@ -1795,6 +2083,112 @@ pub mod process_kill {
         }
         descendants
     }
+
+    // ── Orphaned-server reaper support (issue #448) ───────────────────────
+    //
+    // The stale-port cleanup only removes registry *files* for servers proven
+    // dead; a live server whose registry entry was lost (a spawn-race duplicate,
+    // or a crashed client's headless server) keeps running forever, invisible to
+    // that file-driven pass. These helpers let the reaper enumerate live psmux
+    // server processes by identity (loopback TCP listener + image name + creation
+    // time) so an untracked one can be terminated at startup.
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetExtendedTcpTable(
+            p_tcp_table: *mut u8,
+            pdw_size: *mut u32,
+            b_order: i32,
+            ul_af: u32,
+            table_class: u32,
+            reserved: u32,
+        ) -> u32;
+    }
+
+    const AF_INET: u32 = 2;
+    const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    /// 127.0.0.1 as a native-endian u32 (bytes 127,0,0,1 in the on-wire order the
+    /// TCP table stores dwLocalAddr in). psmux servers always bind 127.0.0.1, so
+    /// this is the only address we consider a server listener.
+    const LOOPBACK_ADDR: u32 = 0x0100_007F;
+
+    /// Enumerate every 127.0.0.1 TCP *listener* as `(owning_pid, port)`.
+    ///
+    /// Uses `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_LISTENER)` so only listening
+    /// sockets are returned — a psmux *client* never listens, so clients can never
+    /// appear here and are structurally safe from the reaper.
+    pub fn loopback_listener_pids() -> Vec<(u32, u16)> {
+        let mut out = Vec::new();
+        unsafe {
+            let mut size: u32 = 0;
+            // First call sizes the buffer.
+            let _ = GetExtendedTcpTable(
+                std::ptr::null_mut(), &mut size, 0, AF_INET,
+                TCP_TABLE_OWNER_PID_LISTENER, 0,
+            );
+            if size == 0 { return out; }
+            let mut buf = vec![0u8; size as usize];
+            let mut attempts = 0;
+            let mut ret = GetExtendedTcpTable(
+                buf.as_mut_ptr(), &mut size, 0, AF_INET,
+                TCP_TABLE_OWNER_PID_LISTENER, 0,
+            );
+            // The table can grow between the sizing and filling calls; retry a
+            // couple of times on ERROR_INSUFFICIENT_BUFFER with the new size.
+            while ret == ERROR_INSUFFICIENT_BUFFER && attempts < 3 {
+                buf.resize(size as usize, 0);
+                ret = GetExtendedTcpTable(
+                    buf.as_mut_ptr(), &mut size, 0, AF_INET,
+                    TCP_TABLE_OWNER_PID_LISTENER, 0,
+                );
+                attempts += 1;
+            }
+            if ret != 0 { return out; }
+
+            // MIB_TCPTABLE_OWNER_PID: u32 dwNumEntries, then rows.
+            // MIB_TCPROW_OWNER_PID (24 bytes): state, localAddr, localPort,
+            // remoteAddr, remotePort, owningPid — each a u32.
+            let base = buf.as_ptr();
+            let num = (base as *const u32).read_unaligned() as usize;
+            const ROW: usize = 24;
+            for i in 0..num {
+                let row = base.add(4 + i * ROW);
+                if 4 + i * ROW + ROW > buf.len() { break; }
+                let local_addr = (row.add(4) as *const u32).read_unaligned();
+                if local_addr != LOOPBACK_ADDR { continue; }
+                let local_port_raw = (row.add(8) as *const u32).read_unaligned();
+                // dwLocalPort is network byte order in the low 16 bits.
+                let port = (((local_port_raw & 0xff) << 8) | ((local_port_raw >> 8) & 0xff)) as u16;
+                let pid = (row.add(20) as *const u32).read_unaligned();
+                out.push((pid, port));
+            }
+        }
+        out
+    }
+
+    /// Current system time as a FILETIME (100ns ticks). Callers capture this
+    /// BEFORE enumerating processes and pass it to `terminate_server_pid` as the
+    /// PID-reuse cutoff (see `terminate_pid`).
+    pub fn now_process_filetime() -> u64 {
+        now_filetime()
+    }
+
+    /// Creation time (FILETIME) of a process by PID, or None if it can't be read.
+    pub fn process_creation_time(pid: u32) -> Option<u64> {
+        process_creation_filetime(pid)
+    }
+
+    /// Terminate an orphaned server PID, guarded by the #447 PID-reuse check:
+    /// the process is killed only if its creation time is no later than
+    /// `max_creation_ft` (captured before the enumeration that found it).
+    pub fn terminate_server_pid(pid: u32, max_creation_ft: u64) {
+        terminate_pid(pid, max_creation_ft);
+    }
+
+    #[cfg(test)]
+    #[path = "../../../tests-rs/test_issue447_kill_pid_reuse.rs"]
+    mod tests_issue447_kill_pid_reuse;
 }
 
 #[cfg(not(windows))]
@@ -1810,6 +2204,12 @@ pub mod process_kill {
             let _ = child.kill();
         }
     }
+
+    // Orphaned-server reaper stubs (issue #448) — no-ops off Windows.
+    pub fn loopback_listener_pids() -> Vec<(u32, u16)> { Vec::new() }
+    pub fn now_process_filetime() -> u64 { 0 }
+    pub fn process_creation_time(_pid: u32) -> Option<u64> { None }
+    pub fn terminate_server_pid(_pid: u32, _max_creation_ft: u64) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -2400,6 +2800,189 @@ impl Utf16ConsoleWriter {
     }
 }
 
+// ─── "Bold is bright" SGR restoration (issue #425) ──────────────────────────
+//
+// crossterm 0.29 serialises every one of the 16 basic ANSI colors as a
+// 256-indexed sequence (`38;5;N` for foreground, `48;5;N` for background —
+// see crossterm's `Colored` Display impl).  The 256-indexed form suppresses
+// the outer terminal's "bold is bright" behaviour: a bare shell emitting
+// `ESC[32;1m` reaches Windows Terminal as `ESC[32m`+`ESC[1m` and renders as
+// *bright* green, but the same text routed through psmux reached WT as
+// `ESC[38;5;2m`+`ESC[1m`, which WT renders as muted green with a heavier
+// font.  Restoring the standard SGR codes (30-37/90-97 fg, 40-47/100-107 bg)
+// for palette indices 0-15 makes psmux match a bare shell.
+
+/// Global toggle for the "bold is bright" SGR rewrite (issue #425 option
+/// `bold-is-bright`, default on).  The console writer is a detached singleton
+/// with no access to `AppState`, so the option is mirrored into this atomic by
+/// whichever process applies the option (config parse or `set-option`).  When
+/// off, `flush()` skips the rewrite and passes crossterm's output through
+/// untouched.
+pub static BOLD_IS_BRIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Set the `bold-is-bright` rewrite toggle (cross-platform; only read by the
+/// Windows console writer).
+pub fn set_bold_is_bright(on: bool) {
+    BOLD_IS_BRIGHT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns true when an SGR parameter list contains only ASCII digits and
+/// `;` separators (the shape crossterm emits).  Anything else (`:` subparams,
+/// private markers) is left untouched.
+#[cfg(windows)]
+fn sgr_params_simple(params: &[u8]) -> bool {
+    params.iter().all(|&c| c.is_ascii_digit() || c == b';')
+}
+
+/// Parse a short decimal token (0-999) into a u16, rejecting empty/oversized.
+#[cfg(windows)]
+fn parse_dec_u16(t: &[u8]) -> Option<u16> {
+    if t.is_empty() || t.len() > 3 {
+        return None;
+    }
+    let mut v: u16 = 0;
+    for &c in t {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v * 10 + (c - b'0') as u16;
+    }
+    Some(v)
+}
+
+/// Append the decimal representation of `v` to `out` without allocating.
+#[cfg(windows)]
+fn push_dec_u16(out: &mut Vec<u8>, mut v: u16) {
+    if v == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut buf = [0u8; 5];
+    let mut i = buf.len();
+    while v > 0 {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+/// Rewrite the parameter list of a single SGR sequence, converting
+/// `38;5;N`/`48;5;N` (N <= 15) into the standard basic/bright color codes.
+/// Truecolor (`38;2;r;g;b`), 256-indexed N >= 16, and underline color
+/// (`58;...`) are copied through verbatim.
+#[cfg(windows)]
+fn rewrite_sgr_params(params: &[u8], out: &mut Vec<u8>) {
+    let tokens: Vec<&[u8]> = params.split(|&c| c == b';').collect();
+    let mut first = true;
+    let mut push = |tok: &[u8], out: &mut Vec<u8>, first: &mut bool| {
+        if !*first {
+            out.push(b';');
+        }
+        out.extend_from_slice(tok);
+        *first = false;
+    };
+    let mut k = 0;
+    while k < tokens.len() {
+        let t = tokens[k];
+        // fg/bg 256-indexed: 38;5;N / 48;5;N
+        if (t == b"38" || t == b"48") && k + 2 < tokens.len() && tokens[k + 1] == b"5" {
+            if let Some(n) = parse_dec_u16(tokens[k + 2]) {
+                if n < 16 {
+                    let code = if t == b"38" {
+                        if n < 8 { 30 + n } else { 90 + (n - 8) }
+                    } else if n < 8 {
+                        40 + n
+                    } else {
+                        100 + (n - 8)
+                    };
+                    if !first {
+                        out.push(b';');
+                    }
+                    push_dec_u16(out, code);
+                    first = false;
+                    k += 3;
+                    continue;
+                }
+            }
+            // N >= 16 or unparsable — copy the three tokens verbatim.
+            push(tokens[k], out, &mut first);
+            push(tokens[k + 1], out, &mut first);
+            push(tokens[k + 2], out, &mut first);
+            k += 3;
+            continue;
+        }
+        // fg/bg/underline truecolor: 38;2;r;g;b — skip past all 5 tokens.
+        if (t == b"38" || t == b"48" || t == b"58") && k + 1 < tokens.len() && tokens[k + 1] == b"2" {
+            let end = (k + 5).min(tokens.len());
+            for m in k..end {
+                push(tokens[m], out, &mut first);
+            }
+            k = end;
+            continue;
+        }
+        // underline 256-indexed: 58;5;N — leave untouched, skip 3 tokens.
+        if t == b"58" && k + 2 < tokens.len() && tokens[k + 1] == b"5" {
+            for m in k..k + 3 {
+                push(tokens[m], out, &mut first);
+            }
+            k += 3;
+            continue;
+        }
+        push(t, out, &mut first);
+        k += 1;
+    }
+}
+
+/// Scan `buf`, copying it into `out` while rewriting the basic-color SGR
+/// sequences (see [`rewrite_sgr_params`]).  Only complete escape sequences
+/// are processed; a trailing incomplete `ESC[...` (or lone `ESC`) is left
+/// unconsumed so the caller can defer it to the next flush.  Returns the
+/// number of input bytes consumed into `out`.
+#[cfg(windows)]
+fn rewrite_sgr_basic_colors(buf: &[u8], out: &mut Vec<u8>) -> usize {
+    let n = buf.len();
+    let mut i = 0;
+    while i < n {
+        let b = buf[i];
+        if b == 0x1B {
+            if i + 1 >= n {
+                return i; // lone trailing ESC — defer
+            }
+            if buf[i + 1] == b'[' {
+                // CSI: scan for the final byte in 0x40..=0x7E.
+                let mut j = i + 2;
+                while j < n && !(0x40..=0x7E).contains(&buf[j]) {
+                    j += 1;
+                }
+                if j >= n {
+                    return i; // incomplete CSI — defer
+                }
+                let final_byte = buf[j];
+                let params = &buf[i + 2..j];
+                if final_byte == b'm' && sgr_params_simple(params) {
+                    out.extend_from_slice(b"\x1b[");
+                    rewrite_sgr_params(params, out);
+                    out.push(b'm');
+                } else {
+                    out.extend_from_slice(&buf[i..=j]);
+                }
+                i = j + 1;
+                continue;
+            }
+            // Non-CSI escape (OSC/DCS/etc.): copy the ESC and continue.  Its
+            // payload is copied verbatim byte-by-byte and never matched as a
+            // CSI, so any embedded "38;5;" text is left untouched.
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+    n
+}
+
 #[cfg(windows)]
 impl std::io::Write for Utf16ConsoleWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -2415,9 +2998,26 @@ impl std::io::Write for Utf16ConsoleWriter {
             return Ok(());
         }
 
+        // Restore standard SGR codes for the 16 basic ANSI colors so the
+        // outer terminal's "bold is bright" rendering works (issue #425).
+        // Only pay the rewrite cost when a candidate `8;5;` token is present
+        // (covers both `38;5;` and `48;5;`); otherwise the buffer is used
+        // as-is.  `deferred` holds a trailing incomplete escape sequence to
+        // carry to the next flush (empty in the common case).
+        let needs_rewrite = BOLD_IS_BRIGHT.load(std::sync::atomic::Ordering::Relaxed)
+            && self.frame_buf.windows(4).any(|w| w == b"8;5;");
+        let mut rewritten: Vec<u8> = Vec::new();
+        let (processed, deferred): (&[u8], &[u8]) = if needs_rewrite {
+            rewritten.reserve(self.frame_buf.len() + 16);
+            let consumed = rewrite_sgr_basic_colors(&self.frame_buf, &mut rewritten);
+            (&rewritten[..], &self.frame_buf[consumed..])
+        } else {
+            (&self.frame_buf[..], &[][..])
+        };
+
         // Convert the buffered UTF-8 to a valid string, handling any
         // incomplete trailing multi-byte sequence.
-        let (valid, remainder) = match std::str::from_utf8(&self.frame_buf) {
+        let (valid, remainder) = match std::str::from_utf8(processed) {
             Ok(s) => (s.len(), 0),
             Err(e) => {
                 let valid_end = e.valid_up_to();
@@ -2425,29 +3025,25 @@ impl std::io::Write for Utf16ConsoleWriter {
                 // sequence — they'll be completed by the next write.
                 // If it's Some, those bytes are genuinely invalid — skip.
                 let skip = e.error_len().unwrap_or(0);
-                (valid_end, self.frame_buf.len() - valid_end - skip)
+                (valid_end, processed.len() - valid_end - skip)
             }
         };
 
         if valid > 0 {
             // Safety: we just validated this range is valid UTF-8.
-            let s = unsafe { std::str::from_utf8_unchecked(&self.frame_buf[..valid]) };
+            let s = unsafe { std::str::from_utf8_unchecked(&processed[..valid]) };
             self.write_wide(s)?;
         }
 
-        // Keep any incomplete trailing bytes for the next flush.
+        // Rebuild the frame buffer: any pending UTF-8 tail first, then the
+        // deferred incomplete escape sequence.
+        let utf8_tail_start = processed.len() - remainder;
+        let mut next = Vec::with_capacity(remainder + deferred.len());
         if remainder > 0 {
-            let start = self.frame_buf.len() - remainder;
-            // Rotate trailing bytes to front.
-            let mut i = 0;
-            while i < remainder {
-                self.frame_buf[i] = self.frame_buf[start + i];
-                i += 1;
-            }
-            self.frame_buf.truncate(remainder);
-        } else {
-            self.frame_buf.clear();
+            next.extend_from_slice(&processed[utf8_tail_start..]);
         }
+        next.extend_from_slice(deferred);
+        self.frame_buf = next;
 
         Ok(())
     }
@@ -2469,6 +3065,115 @@ pub fn create_writer() -> PsmuxWriter {
     { Utf16ConsoleWriter::new() }
     #[cfg(not(windows))]
     { std::io::stdout() }
+}
+
+#[cfg(all(test, windows))]
+mod bold_is_bright_tests {
+    // Issue #425: crossterm serialises the 16 basic colors as 256-indexed
+    // `38;5;N`, which suppresses the outer terminal's "bold is bright".  These
+    // tests lock in the byte-level rewrite that restores the standard codes.
+    use super::{rewrite_sgr_basic_colors, rewrite_sgr_params};
+
+    fn rewrite(input: &str) -> String {
+        let mut out = Vec::new();
+        let consumed = rewrite_sgr_basic_colors(input.as_bytes(), &mut out);
+        assert_eq!(consumed, input.len(), "expected full consumption");
+        String::from_utf8(out).unwrap()
+    }
+
+    fn params(input: &str) -> String {
+        let mut out = Vec::new();
+        rewrite_sgr_params(input.as_bytes(), &mut out);
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn basic_fg_becomes_standard() {
+        // 38;5;0..7 -> 30..37
+        for n in 0u8..8 {
+            assert_eq!(params(&format!("38;5;{n}")), format!("{}", 30 + n));
+        }
+        // 38;5;8..15 -> 90..97
+        for n in 8u8..16 {
+            assert_eq!(params(&format!("38;5;{n}")), format!("{}", 90 + (n - 8)));
+        }
+    }
+
+    #[test]
+    fn basic_bg_becomes_standard() {
+        for n in 0u8..8 {
+            assert_eq!(params(&format!("48;5;{n}")), format!("{}", 40 + n));
+        }
+        for n in 8u8..16 {
+            assert_eq!(params(&format!("48;5;{n}")), format!("{}", 100 + (n - 8)));
+        }
+    }
+
+    #[test]
+    fn green_bold_matches_bare_shell() {
+        // The exact issue scenario: crossterm emits fg then bold as separate
+        // SGRs.  After rewrite the green must be the standard `32` so WT
+        // brightens it, and the bold `1` must survive.
+        assert_eq!(rewrite("\x1b[38;5;2m\x1b[1m"), "\x1b[32m\x1b[1m");
+        // Combined form (color + bold in one SGR) is handled too.
+        assert_eq!(params("38;5;2;1"), "32;1");
+    }
+
+    #[test]
+    fn indexed_over_15_preserved() {
+        assert_eq!(params("38;5;240"), "38;5;240");
+        assert_eq!(params("48;5;250"), "48;5;250");
+        assert_eq!(params("38;5;16"), "38;5;16");
+    }
+
+    #[test]
+    fn truecolor_preserved() {
+        assert_eq!(params("38;2;255;0;0"), "38;2;255;0;0");
+        assert_eq!(params("48;2;1;2;3"), "48;2;1;2;3");
+        // A blue channel equal to "5" must not be misread as the 256 selector.
+        assert_eq!(params("38;2;5;5;5"), "38;2;5;5;5");
+    }
+
+    #[test]
+    fn underline_color_untouched() {
+        assert_eq!(params("58;5;2"), "58;5;2");
+        assert_eq!(params("58;2;1;2;3"), "58;2;1;2;3");
+    }
+
+    #[test]
+    fn already_standard_and_attrs_untouched() {
+        assert_eq!(params("32"), "32");
+        assert_eq!(params("1"), "1");
+        assert_eq!(params("0"), "0");
+        assert_eq!(params("32;1;4"), "32;1;4");
+        assert_eq!(params(""), "");
+    }
+
+    #[test]
+    fn non_sgr_sequences_and_text_preserved() {
+        // Cursor move ends in 'H', not 'm' — leave alone.
+        assert_eq!(rewrite("\x1b[10;20H"), "\x1b[10;20H");
+        // Private CSI (show cursor) untouched.
+        assert_eq!(rewrite("\x1b[?25h"), "\x1b[?25h");
+        // OSC payload containing "38;5;" text must not be rewritten.
+        assert_eq!(rewrite("\x1b]0;38;5;2\x07"), "\x1b]0;38;5;2\x07");
+        // Plain text passes through.
+        assert_eq!(rewrite("hello \x1b[38;5;1mred\x1b[0m"), "hello \x1b[31mred\x1b[0m");
+    }
+
+    #[test]
+    fn incomplete_trailing_escape_deferred() {
+        // A split CSI at the buffer end is left unconsumed for the next flush.
+        let input = b"ok\x1b[38;5";
+        let mut out = Vec::new();
+        let consumed = rewrite_sgr_basic_colors(input, &mut out);
+        assert_eq!(consumed, 2, "should defer from the ESC");
+        assert_eq!(out, b"ok");
+        // Lone trailing ESC deferred too.
+        let mut out2 = Vec::new();
+        assert_eq!(rewrite_sgr_basic_colors(b"hi\x1b", &mut out2), 2);
+        assert_eq!(out2, b"hi");
+    }
 }
 
 // ---------------------------------------------------------------------------

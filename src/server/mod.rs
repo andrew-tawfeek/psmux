@@ -33,7 +33,7 @@ use crate::layout::{dump_layout_json, dump_layout_json_fast, apply_layout, cycle
     cycle_layout_reverse};
 use crate::window_ops::{toggle_zoom, remote_mouse_down, remote_mouse_drag, remote_mouse_up,
     remote_mouse_button, remote_mouse_motion, remote_scroll_up, remote_scroll_down,
-    swap_pane, break_pane_to_window, unzoom_if_zoomed, resize_pane_vertical,
+    swap_pane, swap_pane_with_path, break_pane_to_window, unzoom_if_zoomed, resize_pane_vertical,
     resize_pane_horizontal, resize_pane_absolute, rotate_panes, respawn_active_pane,
     handle_pane_mouse, handle_pane_scroll, handle_split_set_sizes, handle_split_resize_done};
 use crate::config::{load_config, parse_key_string, format_key_binding, normalize_key_for_binding,
@@ -106,6 +106,19 @@ fn ensure_session_registry_files(home: &str, app: &AppState) {
         .unwrap_or(true)
     {
         let _ = std::fs::write(&sid_path, &sid_value);
+    }
+
+    // Record this server's OS process ID (issue #448). Written together with
+    // port/key/sid so a live server is never listening without a PID anchor, and
+    // re-ensured periodically so the entry self-heals after rename/claim. This is
+    // what lets startup reap live-but-orphaned duplicate servers by identity.
+    let pid_path = format!("{}\\{}.pid", dir, base);
+    let pid_value = std::process::id().to_string();
+    if std::fs::read_to_string(&pid_path)
+        .map(|s| s.trim() != pid_value)
+        .unwrap_or(true)
+    {
+        let _ = std::fs::write(&pid_path, &pid_value);
     }
 }
 
@@ -728,6 +741,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
         let _ = std::fs::remove_file(format!("{}\\.psmux\\{}.port", home, base));
         let _ = std::fs::remove_file(format!("{}\\.psmux\\{}.key", home, base));
         let _ = std::fs::remove_file(format!("{}\\.psmux\\{}.sid", home, base));
+        let _ = std::fs::remove_file(format!("{}\\.psmux\\{}.pid", home, base));
     }));
     // Install console control handler to prevent termination on client detach
     install_console_ctrl_handler();
@@ -979,7 +993,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
     let create_result = if let Some(ref raw_args) = raw_command {
         create_window_raw(&*pty_system, &mut app, raw_args)
     } else {
-        create_window(&*pty_system, &mut app, initial_command.as_deref(), None)
+        create_window(&*pty_system, &mut app, initial_command.as_deref(), None, false)
     };
     if let Err(e) = create_result {
         // Issue #167: when the server fails to spawn its initial pane the
@@ -1016,11 +1030,15 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
             Err(e) => { eprintln!("psmux: warm pane pre-spawn failed: {e}"); }
         }
     }
-    // Fire client-attached hooks once at startup so plugins populate initial
-    // data (e.g. CPU/battery) even for detached sessions (tppanel previews).
-    crate::commands::fire_hooks(&mut app, "client-attached");
-    // Fire session-created hook at startup
-    crate::commands::fire_hooks(&mut app, "session-created");
+    // Fire client-attached and session-created hooks once at startup so plugins
+    // populate initial data (e.g. CPU/battery) even for detached sessions
+    // (tppanel previews). Skip the warm server: firing here would double-fire
+    // every client/session hook (e.g. a duplicate continuum auto-save loop). A
+    // claimed warm server gets them once it becomes real (see CtrlReq::ClaimSession).
+    if !app.is_warm_server() {
+        crate::commands::fire_hooks(&mut app, "client-attached");
+        crate::commands::fire_hooks(&mut app, "session-created");
+    }
     // Spawn a warm server for the NEXT new-session when the current session
     // is allowed to keep background state alive.
     if should_spawn_warm_server(&app) {
@@ -1192,11 +1210,28 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         let _ = pane.writer.flush();
                     }
                 }
+                // Answer CPR for the active window's floating panes too — same
+                // reason as popups: an interactive float shell blocks on ESC[6n.
+                if let Some(win) = app.windows.get_mut(app.active_idx) {
+                    for fp in win.floating.iter_mut() {
+                        if fp.pane.cpr_pending.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                            let (r, c) = fp.pane.term.lock()
+                                .map(|g| g.screen().cursor_position())
+                                .unwrap_or((0, 0));
+                            let response = format!("\x1b[{};{}R", r + 1, c + 1);
+                            use std::io::Write as _;
+                            let _ = fp.pane.writer.write_all(response.as_bytes());
+                            let _ = fp.pane.writer.flush();
+                        }
+                    }
+                }
             }
         }
-        // When a popup PTY is active, always push frames so interactive
-        // content (e.g. fzf, shell prompts) updates in real-time.
-        if matches!(app.mode, Mode::PopupMode { .. }) {
+        // When a popup PTY or a floating pane is active, always push frames so
+        // interactive content (fzf, shell prompts) updates in real-time.
+        if matches!(app.mode, Mode::PopupMode { .. })
+            || app.windows.get(app.active_idx).map_or(false, |w| !w.floating.is_empty())
+        {
             state_dirty = true;
         }
         let echo_active = echo_pending_until.map_or(false, |t| t.elapsed().as_millis() < 50);
@@ -1287,11 +1322,11 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         CtrlReq::PaneForwardStatus(..) => "PaneForwardStatus",
                         CtrlReq::PaneForwardKill(..) => "PaneForwardKill",
                         CtrlReq::MoveWindow(..) => "MoveWindow",
-                        CtrlReq::SwapWindow(_) => "SwapWindow",
+                        CtrlReq::SwapWindow(..) => "SwapWindow",
                         _ => "",
                     };
                     match req {
-                CtrlReq::NewWindow(cmd, name, detached, start_dir) => {
+                CtrlReq::NewWindow(cmd, name, detached, start_dir, title, empty) => {
                     if let Some(cmds) = app.hooks.get("before-new-window") { let cmds = cmds.clone(); for cmd in &cmds { let _ = execute_command_string(&mut app, cmd); } }
                     let prev_idx = app.active_idx;
                     // Expand format variables like #{pane_current_path} (#111)
@@ -1301,12 +1336,21 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // Hide the warm pane when an explicit start dir is requested
                     // so create_window spawns a fresh shell in the correct CWD.
                     let stashed_warm = if start_dir.is_some() { app.warm_pane.take() } else { None };
-                    if let Err(e) = create_window(&*pty_system, &mut app, cmd.as_deref(), start_dir.as_deref()) {
+                    if let Err(e) = create_window(&*pty_system, &mut app, cmd.as_deref(), start_dir.as_deref(), empty) {
                         eprintln!("psmux: new-window error: {e}");
                     }
                     if let Some(wp) = stashed_warm { app.warm_pane = Some(wp); }
                     if let Some(prev) = saved_dir { env::set_current_dir(prev).ok(); }
                     if let Some(n) = name { app.windows.last_mut().map(|w| { w.name = n; w.manual_rename = true; }); }
+                    // -T: set the new pane's title at creation (tmux new-window -T).
+                    if let Some(t) = title {
+                        if let Some(win) = app.windows.last_mut() {
+                            if let Some(p) = active_pane_mut(&mut win.root, &win.active_path) {
+                                p.title_locked = !t.is_empty();
+                                p.title = t;
+                            }
+                        }
+                    }
                     if detached { app.active_idx = prev_idx; }
                     // Replenish warm pane pool for next new-window
                     // Warm-pane replenish is deferred OFF the command path — it
@@ -1315,19 +1359,27 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // other clients' commands.
                     resize_all_panes(&mut app); meta_dirty = true; hook_event = Some("after-new-window");
                 }
-                CtrlReq::NewWindowPrint(cmd, name, detached, start_dir, format_str, resp) => {
+                CtrlReq::NewWindowPrint(cmd, name, detached, start_dir, format_str, resp, title, empty) => {
                     if let Some(cmds) = app.hooks.get("before-new-window") { let cmds = cmds.clone(); for cmd in &cmds { let _ = execute_command_string(&mut app, cmd); } }
                     let prev_idx = app.active_idx;
                     let start_dir = start_dir.map(|d| expand_format(&d, &app)).filter(|d| !d.is_empty());
                     let saved_dir = if start_dir.is_some() { env::current_dir().ok() } else { None };
                     if let Some(dir) = &start_dir { env::set_current_dir(dir).ok(); }
                     let stashed_warm = if start_dir.is_some() { app.warm_pane.take() } else { None };
-                    if let Err(e) = create_window(&*pty_system, &mut app, cmd.as_deref(), start_dir.as_deref()) {
+                    if let Err(e) = create_window(&*pty_system, &mut app, cmd.as_deref(), start_dir.as_deref(), empty) {
                         eprintln!("psmux: new-window error: {e}");
                     }
                     if let Some(wp) = stashed_warm { app.warm_pane = Some(wp); }
                     if let Some(prev) = saved_dir { env::set_current_dir(prev).ok(); }
                     if let Some(n) = name { app.windows.last_mut().map(|w| { w.name = n; w.manual_rename = true; }); }
+                    if let Some(t) = title {
+                        if let Some(win) = app.windows.last_mut() {
+                            if let Some(p) = active_pane_mut(&mut win.root, &win.active_path) {
+                                p.title_locked = !t.is_empty();
+                                p.title = t;
+                            }
+                        }
+                    }
                     // Use full format engine for -P output (tmux compatible)
                     let new_win_idx = app.windows.len() - 1;
                     let fmt = format_str.as_deref().unwrap_or("#{session_name}:#{window_index}");
@@ -1341,10 +1393,37 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // other clients' commands.
                     resize_all_panes(&mut app); meta_dirty = true; hook_event = Some("after-new-window");
                 }
-                CtrlReq::SplitWindow(k, cmd, detached, start_dir, split_size, resp) => {
+                CtrlReq::SplitWindow(k, cmd, detached, start_dir, split_size, resp, title) => {
                     if let Some(cmds) = app.hooks.get("before-split-window") { let cmds = cmds.clone(); for cmd in &cmds { let _ = execute_command_string(&mut app, cmd); } }
                     // tmux: split-window without -Z permanently unzooms (#82)
                     unzoom_if_zoomed(&mut app);
+                    // tmux: split-window INSIDE a floating pane creates ANOTHER
+                    // floating pane (offset from it), not a tiled split.
+                    let float_src = {
+                        let win = &app.windows[app.active_idx];
+                        win.floating_focus.and_then(|fi| win.floating.get(fi)).map(|fp| (fp.x, fp.y, fp.w, fp.h, fp.border.clone()))
+                    };
+                    if let Some((sx, sy, sw, sh, sborder)) = float_src {
+                        let win_w = app.last_window_area.width.max(10);
+                        let win_h = app.last_window_area.height.max(10);
+                        let nx = (sx + 2).min(win_w.saturating_sub(sw));
+                        let ny = (sy + 2).min(win_h.saturating_sub(sh));
+                        let inner_h = sh.saturating_sub(2).max(1);
+                        let inner_w = sw.saturating_sub(2).max(1);
+                        let cmdstr = cmd.clone().unwrap_or_default();
+                        let sd = start_dir.clone().map(|d| expand_format(&d, &app)).filter(|d| !d.is_empty());
+                        let pane_id = app.next_pane_id;
+                        if let Some(mut pane) = crate::popup::create_popup_pane(&cmdstr, sd.as_deref(), inner_h, inner_w, pane_id, &app.session_name, &app.environment) {
+                            app.next_pane_id += 1;
+                            let t = title.clone().unwrap_or_default();
+                            if !t.is_empty() { pane.title = t.clone(); pane.title_locked = true; }
+                            let win = &mut app.windows[app.active_idx];
+                            win.floating.push(crate::types::FloatingPane { pane, x: nx, y: ny, w: sw, h: sh, border: sborder, id: pane_id, title: t, position: None });
+                            if !detached { win.floating_focus = Some(win.floating.len() - 1); }
+                            state_dirty = true;
+                        }
+                        let _ = resp.send(String::new());
+                    } else {
                     let start_dir = start_dir.map(|d| expand_format(&d, &app)).filter(|d| !d.is_empty());
                     let saved_dir = if start_dir.is_some() { env::current_dir().ok() } else { None };
                     if let Some(dir) = &start_dir { env::set_current_dir(dir).ok(); }
@@ -1373,6 +1452,15 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         if let Some(Node::Split { sizes, .. }) = get_split_mut(&mut win.root, &prev_path) {
                             sizes[0] = 100 - pct;
                             sizes[1] = pct;
+                        }
+                    }
+                    // -T: the just-created pane is currently active in this
+                    // window, so set its title before any detached revert.
+                    if let Some(t) = title {
+                        let win = &mut app.windows[app.active_idx];
+                        if let Some(p) = active_pane_mut(&mut win.root, &win.active_path) {
+                            p.title_locked = !t.is_empty();
+                            p.title = t;
                         }
                     }
                     if detached {
@@ -1406,8 +1494,9 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // of window-creates never chains blocking spawns that stall
                     // other clients' commands.
                     resize_all_panes(&mut app); meta_dirty = true; hook_event = Some("after-split-window");
+                    }
                 }
-                CtrlReq::SplitWindowPrint(k, cmd, detached, start_dir, split_size, format_str, resp) => {
+                CtrlReq::SplitWindowPrint(k, cmd, detached, start_dir, split_size, format_str, resp, title) => {
                     if let Some(cmds) = app.hooks.get("before-split-window") { let cmds = cmds.clone(); for cmd in &cmds { let _ = execute_command_string(&mut app, cmd); } }
                     unzoom_if_zoomed(&mut app);
                     let start_dir = start_dir.map(|d| expand_format(&d, &app)).filter(|d| !d.is_empty());
@@ -1433,6 +1522,14 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         if let Some(Node::Split { sizes, .. }) = get_split_mut(&mut win.root, &prev_path) {
                             sizes[0] = 100 - pct;
                             sizes[1] = pct;
+                        }
+                    }
+                    // -T: set the new (currently active) pane's title.
+                    if let Some(t) = title {
+                        let win = &mut app.windows[app.active_idx];
+                        if let Some(p) = active_pane_mut(&mut win.root, &win.active_path) {
+                            p.title_locked = !t.is_empty();
+                            p.title = t;
                         }
                     }
                     // Use full format engine for -P output (tmux compatible)
@@ -1466,7 +1563,24 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                 }
                 CtrlReq::KillPane => {
                     if let Some(cmds) = app.hooks.get("before-kill-pane") { let cmds = cmds.clone(); for cmd in &cmds { let _ = execute_command_string(&mut app, cmd); } }
-                    unzoom_if_zoomed(&mut app); let _ = kill_active_pane(&mut app); resize_all_panes(&mut app); meta_dirty = true; hook_event = Some("after-kill-pane");
+                    // A focused floating pane is closed by kill-pane instead of a
+                    // tiled pane. The child is dropped with the FloatingPane.
+                    let closed_float = {
+                        let win = &mut app.windows[app.active_idx];
+                        if let Some(fi) = win.floating_focus {
+                            if fi < win.floating.len() {
+                                let mut fp = win.floating.remove(fi);
+                                let _ = fp.pane.child.kill();
+                                win.floating_focus = if win.floating.is_empty() { None } else { Some(win.floating.len() - 1) };
+                                true
+                            } else { false }
+                        } else { false }
+                    };
+                    if closed_float {
+                        state_dirty = true;
+                    } else {
+                        unzoom_if_zoomed(&mut app); let _ = kill_active_pane(&mut app); resize_all_panes(&mut app); meta_dirty = true; hook_event = Some("after-kill-pane");
+                    }
                 }
                 CtrlReq::KillPaneById(pid) => {
                     if let Some(cmds) = app.hooks.get("before-kill-pane") { let cmds = cmds.clone(); for cmd in &cmds { let _ = execute_command_string(&mut app, cmd); } }
@@ -1489,9 +1603,8 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                 }
                 CtrlReq::FocusWindow(wid) => {
                     // wid is a display index (same as tmux window number), convert to internal array index
-                    if wid >= app.window_base_index {
-                        let internal_idx = wid - app.window_base_index;
-                        if internal_idx < app.windows.len() && internal_idx != app.active_idx {
+                    if let Some(internal_idx) = app.win_pos(wid) {
+                        if internal_idx != app.active_idx {
                             switch_with_copy_save(&mut app, |app| {
                                 app.last_window_idx = app.active_idx;
                                 app.active_idx = internal_idx;
@@ -1575,11 +1688,8 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         ).unwrap_or(usize::MAX);
                         temp_focus_restore = Some((app.active_idx, pane_id));
                     }
-                    if wid >= app.window_base_index {
-                        let internal_idx = wid - app.window_base_index;
-                        if internal_idx < app.windows.len() {
-                            app.active_idx = internal_idx;
-                        }
+                    if let Some(internal_idx) = app.win_pos(wid) {
+                        app.active_idx = internal_idx;
                     }
                 }
                 CtrlReq::FocusWindowByNameTemp(ref name) => {
@@ -1678,33 +1788,33 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     }
                 }
                 CtrlReq::ClientDetach(cid) => {
-                    app.attached_clients = app.attached_clients.saturating_sub(1);
-                    app.client_sizes.remove(&cid);
-                    app.client_registry.remove(&cid);
-                    app.client_prefix_active = false;
-                    if app.latest_client_id == Some(cid) {
-                        app.latest_client_id = None;
-                    }
-                    // Recompute effective size from remaining clients
-                    if let Some((w, h)) = compute_effective_client_size(&app) {
-                        app.last_window_area = Rect { x: 0, y: 0, width: w, height: h };
-                        resize_all_panes(&mut app);
-                    }
-                    hook_event = Some("client-detached");
-                    if app.attached_clients == 0 && app.destroy_unattached {
-                        let home = env::var("USERPROFILE").or_else(|_| env::var("HOME")).unwrap_or_default();
-                        let regpath = format!("{}\\.psmux\\{}.port", home, app.port_file_base());
-                        let keypath = format!("{}\\.psmux\\{}.key", home, app.port_file_base());
-                        let _ = std::fs::remove_file(&regpath);
-                        let _ = std::fs::remove_file(&keypath);
-                        crate::session::remove_session_id_file(&app.port_file_base());
-                        crate::types::shutdown_persistent_streams();
-                        tree::kill_all_children_batch(&mut app.windows);
-                        if let Some(mut wp) = app.warm_pane.take() {
-                            wp.child.kill().ok();
+                    // Route through the idempotent reaper so a duplicate detach
+                    // for one `cid` (e.g. reader-EOF and writer-teardown both
+                    // observing the same dead connection) cannot over-decrement
+                    // `attached_clients` or re-run the destroy-unattached path.
+                    // Side effects run only on a real reap.
+                    if app.reap_client(cid) {
+                        // Recompute effective size from remaining clients
+                        if let Some((w, h)) = compute_effective_client_size(&app) {
+                            app.last_window_area = Rect { x: 0, y: 0, width: w, height: h };
+                            resize_all_panes(&mut app);
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                        std::process::exit(0);
+                        hook_event = Some("client-detached");
+                        if app.attached_clients == 0 && app.destroy_unattached {
+                            let home = env::var("USERPROFILE").or_else(|_| env::var("HOME")).unwrap_or_default();
+                            let regpath = format!("{}\\.psmux\\{}.port", home, app.port_file_base());
+                            let keypath = format!("{}\\.psmux\\{}.key", home, app.port_file_base());
+                            let _ = std::fs::remove_file(&regpath);
+                            let _ = std::fs::remove_file(&keypath);
+                            crate::session::remove_session_id_file(&app.port_file_base());
+                            crate::types::shutdown_persistent_streams();
+                            tree::kill_all_children_batch(&mut app.windows);
+                            if let Some(mut wp) = app.warm_pane.take() {
+                                wp.child.kill().ok();
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            std::process::exit(0);
+                        }
                     }
                 }
                 CtrlReq::DumpLayout(resp) => {
@@ -1850,7 +1960,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     };
                     let cursor_style_code = crate::rendering::configured_cursor_code();
                     let _ = std::fmt::Write::write_fmt(&mut combined_buf, format_args!(
-                        "{{\"layout\":{},\"windows\":{},\"prefix\":\"{}\",\"prefix2\":\"{}\",\"tree\":{},\"base_index\":{},\"pane_base_index\":{},\"prediction_dimming\":{},\"status_style\":\"{}\",\"status_left\":\"{}\",\"status_right\":\"{}\",\"pane_border_style\":\"{}\",\"pane_active_border_style\":\"{}\",\"pane_border_hover_style\":\"{}\",\"wsf\":\"{}\",\"wscf\":\"{}\",\"wss\":\"{}\",\"ws_style\":\"{}\",\"wsc_style\":\"{}\",\"clock_mode\":{},\"bindings\":{},\"status_left_length\":{},\"status_right_length\":{},\"status_lines\":{},\"status_format\":{},\"mode_style\":\"{}\",\"message_style\":\"{}\",\"status_position\":\"{}\",\"status_justify\":\"{}\",\"cursor_style_code\":{},\"status_visible\":{},\"repeat_time\":{},\"zoomed\":{},\"defaults_suppressed\":{},\"pwsh_mouse_selection\":{},\"mouse_selection\":{},\"paste_detection\":{},\"choose_tree_preview\":{},\"scroll_enter_copy_mode\":{}}}",
+                        "{{\"layout\":{},\"windows\":{},\"prefix\":\"{}\",\"prefix2\":\"{}\",\"tree\":{},\"base_index\":{},\"pane_base_index\":{},\"prediction_dimming\":{},\"status_style\":\"{}\",\"status_left\":\"{}\",\"status_right\":\"{}\",\"pane_border_style\":\"{}\",\"pane_active_border_style\":\"{}\",\"pane_border_hover_style\":\"{}\",\"wsf\":\"{}\",\"wscf\":\"{}\",\"wss\":\"{}\",\"ws_style\":\"{}\",\"wsc_style\":\"{}\",\"clock_mode\":{},\"bindings\":{},\"status_left_length\":{},\"status_right_length\":{},\"status_lines\":{},\"status_format\":{},\"mode_style\":\"{}\",\"message_style\":\"{}\",\"status_position\":\"{}\",\"status_justify\":\"{}\",\"cursor_style_code\":{},\"status_visible\":{},\"repeat_time\":{},\"zoomed\":{},\"defaults_suppressed\":{},\"pwsh_mouse_selection\":{},\"mouse_selection\":{},\"paste_detection\":{},\"choose_tree_preview\":{},\"scroll_enter_copy_mode\":{},\"bold_is_bright\":{}}}",
                         layout_json, cached_windows_json, cached_prefix_str, cached_prefix2_str, cached_tree_json, cached_base_index, app.pane_base_index, cached_pred_dim, ss_escaped, sl_expanded, sr_expanded, pbs_escaped, pabs_escaped, pbhs_escaped, wsf_escaped, wscf_escaped, wss_escaped, ws_style_escaped, wsc_style_escaped,
                         matches!(app.mode, Mode::ClockMode), cached_bindings_json,
                         app.status_left_length, app.status_right_length, app.status_lines, status_format_json,
@@ -1863,7 +1973,11 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         app.paste_detection,
                         app.choose_tree_preview,
                         app.scroll_enter_copy_mode,
+                        app.bold_is_bright,
                     ));
+                    // #451: append status-bar style options dropped in the
+                    // app.rs->client.rs modularization.
+                    helpers::append_extra_style_json(&mut combined_buf, &app);
                     // Inject overlay state (popup, menu, confirm, display_panes)
                     {
                         // Inject clock_colour if set
@@ -1890,6 +2004,19 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                                 combined_buf.push('}');
                             }
                         }
+                        // Inject pane-border-lines independently — it may be set
+                        // without pane-border-status.
+                        if let Some(pbl) = app.user_options.get("pane-border-lines") {
+                            if combined_buf.ends_with('}') {
+                                combined_buf.pop();
+                                combined_buf.push_str(",\"pane_border_lines\":\"");
+                                combined_buf.push_str(&json_escape_string(pbl));
+                                combined_buf.push('"');
+                                combined_buf.push('}');
+                            }
+                        }
+                        helpers::append_copy_ln_json(&app, &mut combined_buf);
+                        helpers::append_floats_json(&app, &mut combined_buf);
                         // set-titles: when on, expand set-titles-string and ship
                         // it so the client emits OSC 0 to its host terminal.
                         if app.set_titles && combined_buf.ends_with('}') {
@@ -1969,7 +2096,10 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         use std::io::Write as _;
                         static SRV_LOG: std::sync::OnceLock<std::sync::Mutex<std::fs::File>> = std::sync::OnceLock::new();
                         let log = SRV_LOG.get_or_init(|| {
-                            let p = std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\gj".into())).join("psmux_server_latency.log");
+                            let base = std::env::var("USERPROFILE")
+                                .map(std::path::PathBuf::from)
+                                .unwrap_or_else(|_| std::env::temp_dir());
+                            let p = base.join("psmux_server_latency.log");
                             std::sync::Mutex::new(std::fs::File::create(p).expect("create latency log"))
                         });
                         if let Ok(mut f) = log.lock() {
@@ -2169,12 +2299,13 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                                 "ESCAPE" | "ESC" => send_text_to_active(&mut app, "\x1b")?,
                                 "SPACE" => send_text_to_active(&mut app, " ")?,
                                 "BSPACE" | "BACKSPACE" => send_text_to_active(&mut app, "\x7f")?,
-                                "UP" => send_text_to_active(&mut app, "\x1b[A")?,
-                                "DOWN" => send_text_to_active(&mut app, "\x1b[B")?,
-                                "RIGHT" => send_text_to_active(&mut app, "\x1b[C")?,
-                                "LEFT" => send_text_to_active(&mut app, "\x1b[D")?,
-                                "HOME" => send_text_to_active(&mut app, "\x1b[H")?,
-                                "END" => send_text_to_active(&mut app, "\x1b[F")?,
+                                // DECCKM app-cursor mode: SS3, not CSI (see crate::input::csi_cursor_to_ss3).
+                                "UP" => send_key_to_active(&mut app, "up")?,
+                                "DOWN" => send_key_to_active(&mut app, "down")?,
+                                "RIGHT" => send_key_to_active(&mut app, "right")?,
+                                "LEFT" => send_key_to_active(&mut app, "left")?,
+                                "HOME" => send_key_to_active(&mut app, "home")?,
+                                "END" => send_key_to_active(&mut app, "end")?,
                                 "PAGEUP" | "PPAGE" => send_text_to_active(&mut app, "\x1b[5~")?,
                                 "PAGEDOWN" | "NPAGE" => send_text_to_active(&mut app, "\x1b[6~")?,
                                 "DELETE" | "DC" => send_text_to_active(&mut app, "\x1b[3~")?,
@@ -2201,6 +2332,24 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                                     if let Some(c) = key.chars().nth(4) {
                                         if let Some(ctrl) = crate::input::ctrl_char_send_keys_byte(c) {
                                             send_text_to_active(&mut app, &format!("\x1b{}", ctrl as char))?;
+                                        }
+                                    }
+                                }
+                                // Ctrl+Shift+<punctuation/digit> that collapses to a single
+                                // C0 byte, e.g. Ctrl+/ delivered by ConPTY terminals
+                                // (Alacritty, WezTerm) as "C-S--" (VK_OEM_MINUS + Ctrl +
+                                // Shift).  It must reach the child as 0x1f (^_), matching
+                                // Ctrl+_ and tmux, so neovim's Ctrl+/ comment toggle fires
+                                // (issue #394).  This MUST precede the generic C- arm below,
+                                // whose nth(2) extraction would otherwise read the 'S' and
+                                // mis-send Ctrl+S.
+                                s if (s.starts_with("C-S-") || s.starts_with("C-s-"))
+                                    && s.chars().count() == 5
+                                    && s.chars().nth(4).map_or(false, |c| !c.is_ascii_alphabetic()) =>
+                                {
+                                    if let Some(c) = s.chars().nth(4) {
+                                        if let Some(ctrl) = crate::input::ctrl_char_send_keys_byte(c) {
+                                            send_text_to_active(&mut app, &String::from(ctrl as char))?;
                                         }
                                     }
                                 }
@@ -2658,9 +2807,8 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                 }
                 CtrlReq::SelectWindow(idx) => {
                     if let Some(cmds) = app.hooks.get("before-select-window") { let cmds = cmds.clone(); for cmd in &cmds { let _ = execute_command_string(&mut app, cmd); } }
-                    if idx >= app.window_base_index {
-                        let internal_idx = idx - app.window_base_index;
-                        if internal_idx < app.windows.len() && internal_idx != app.active_idx {
+                    if let Some(internal_idx) = app.win_pos(idx) {
+                        if internal_idx != app.active_idx {
                             switch_with_copy_save(&mut app, |app| {
                                 app.last_window_idx = app.active_idx;
                                 app.active_idx = internal_idx;
@@ -2722,7 +2870,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         let mut panes = Vec::new();
                         collect_all_panes(&win.root, &mut panes);
                         for (id, cols, rows) in panes {
-                            output.push_str(&format!("{}:{}: %{} [{}x{}]\n", app.session_name, wi + app.window_base_index, id, cols, rows));
+                            output.push_str(&format!("{}:{}: %{} [{}x{}]\n", app.session_name, app.win_display_index(wi), id, cols, rows));
                         }
                     }
                     let _ = resp.send(output);
@@ -2736,8 +2884,10 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                 }
                 CtrlReq::KillWindow => {
                     if app.windows.len() > 1 {
-                        let mut win = app.windows.remove(app.active_idx);
+                        let removed_pos = app.active_idx;
+                        let mut win = app.windows.remove(removed_pos);
                         kill_all_children(&mut win.root);
+                        app.on_window_removed(removed_pos);
                         if app.active_idx >= app.windows.len() { app.active_idx = app.windows.len() - 1; }
                     } else {
                         // Last window: kill all children; reaper will detect empty session and exit
@@ -2810,6 +2960,9 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         // Rename .sid file to match new session name
                         crate::session::remove_session_id_file(&app.port_file_base());
                         crate::session::write_session_id_file(&new_base, app.session_id);
+                        // Re-anchor the PID sentinel to the new base (issue #448):
+                        // remove_session_id_file above dropped the old .pid.
+                        crate::session::write_session_pid_file(&new_base, std::process::id());
                     }
                     app.session_name = name;
                     // Update env so run-shell/hooks from this server target the new name
@@ -2857,12 +3010,20 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         // Rename .sid file to match new session name
                         crate::session::remove_session_id_file(&app.port_file_base());
                         crate::session::write_session_id_file(&new_base, app.session_id);
+                        // Re-anchor the PID sentinel to the new base (issue #448):
+                        // remove_session_id_file above dropped the old .pid.
+                        crate::session::write_session_pid_file(&new_base, std::process::id());
                     }
                     app.session_name = name;
                     // Warm server's created_at is the warm process start time, not the
                     // user's session-creation time — reset on claim or list-sessions /
                     // session_created / uptime would report the warm pool's age.
                     app.created_at = chrono::Local::now();
+                    // Same reason for the status-interval phase: the warm server skips
+                    // the timer (see should_run_status_interval_timer), so its last-fire
+                    // stamp is the warm start time — reset it so a claimed session fires
+                    // one interval after creation, not immediately.
+                    app.last_status_interval_fire = std::time::Instant::now();
                     // Update env so run-shell/hooks from this server target the new name
                     env::set_var("PSMUX_TARGET_SESSION", app.port_file_base());
                     // Honour the client's working directory: the warm server
@@ -2917,7 +3078,11 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // its own startup, but the user may have changed their
                     // config since then (or the warm server was spawned by a
                     // different session with a different PSMUX_CONFIG_FILE).
+                    // Clear config-derived state first so the reload is authoritative:
+                    // hooks removed from the config drop out, and `set-hook -a`
+                    // append hooks don't stack a second copy onto the warm server's.
                     app.key_tables.clear();
+                    app.hooks.clear();
                     app.defaults_suppressed = false;
                     crate::config::populate_default_bindings(&mut app);
                     load_config(&mut app);
@@ -2929,6 +3094,12 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     if let Ok(mut w) = shared_aliases_main.write() {
                         *w = app.command_aliases.clone();
                     }
+                    // Fire client-attached/session-created for the now-real session:
+                    // the startup path skips these while warm, so this is where a
+                    // claimed session gets them - exactly once - starting plugins
+                    // like continuum's auto-save and auto-restore.
+                    crate::commands::fire_hooks(&mut app, "client-attached");
+                    crate::commands::fire_hooks(&mut app, "session-created");
                     // Fire client-session-changed hook (warm server claimed by new session)
                     if let Some(cmds) = app.hooks.get("client-session-changed") { let cmds = cmds.clone(); for cmd in &cmds { let _ = execute_command_string(&mut app, cmd); } }
                     meta_dirty = true;
@@ -2942,22 +3113,126 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                 CtrlReq::SwapPane(dir) => {
                     // tmux: swap-pane without -Z permanently unzooms (#82)
                     unzoom_if_zoomed(&mut app);
-                    match dir.as_str() {
-                        "U" => { swap_pane(&mut app, FocusDir::Up); }
-                        "D" => { swap_pane(&mut app, FocusDir::Down); }
-                        _ => { swap_pane(&mut app, FocusDir::Down); }
+                    let swapped = match dir.as_str() {
+                        "U" => swap_pane(&mut app, FocusDir::Up),
+                        "D" => swap_pane(&mut app, FocusDir::Down),
+                        "L" => swap_pane(&mut app, FocusDir::Left),
+                        "R" => swap_pane(&mut app, FocusDir::Right),
+                        _ => swap_pane(&mut app, FocusDir::Down),
+                    };
+                    if swapped {
+                        meta_dirty = true;
+                        hook_event = Some("after-swap-pane");
                     }
-                    hook_event = Some("after-swap-pane");
+                }
+                CtrlReq::SwapPaneTarget(target, is_id) => {
+                    // tmux: swap-pane without -Z permanently unzooms (#82)
+                    unzoom_if_zoomed(&mut app);
+                    let path = {
+                        let win = &app.windows[app.active_idx];
+                        if is_id {
+                            crate::tree::find_path_by_id(&win.root, target)
+                        } else {
+                            match target.checked_sub(app.pane_base_index) {
+                                Some(idx) => crate::tree::path_by_position(&win.root, idx),
+                                None => None,
+                            }
+                        }
+                    };
+                    if let Some(path) = path {
+                        if swap_pane_with_path(&mut app, path) {
+                            meta_dirty = true;
+                            hook_event = Some("after-swap-pane");
+                        }
+                    } else {
+                        app.status_message = Some((format!("swap-pane: can't find pane: {}", target), std::time::Instant::now(), None));
+                    }
+                }
+                CtrlReq::SwapPaneSrcDst { src, src_is_id, dst, dst_is_id, detach } => {
+                    // swap-pane -s <src> -t <dst>: swap two explicit panes (#442).
+                    // tmux: swap-pane without -Z permanently unzooms (#82)
+                    unzoom_if_zoomed(&mut app);
+                    fn resolve_pane_path(app: &AppState, val: usize, is_id: bool) -> Option<Vec<usize>> {
+                        let win = &app.windows[app.active_idx];
+                        if is_id {
+                            crate::tree::find_path_by_id(&win.root, val)
+                        } else {
+                            val.checked_sub(app.pane_base_index)
+                                .and_then(|idx| crate::tree::path_by_position(&win.root, idx))
+                        }
+                    }
+                    let sp = resolve_pane_path(&app, src, src_is_id);
+                    let dp = resolve_pane_path(&app, dst, dst_is_id);
+                    match (sp, dp) {
+                        (Some(sp), Some(dp)) => {
+                            if crate::window_ops::swap_pane_between(&mut app, sp, dp, detach) {
+                                meta_dirty = true;
+                                hook_event = Some("after-swap-pane");
+                            }
+                        }
+                        _ => {
+                            app.status_message = Some(("swap-pane: can't find pane".to_string(), std::time::Instant::now(), None));
+                        }
+                    }
+                }
+                CtrlReq::SwapPanePosition(token) => {
+                    // tmux: swap-pane without -Z permanently unzooms (#82)
+                    unzoom_if_zoomed(&mut app);
+                    if let Some(path) = crate::window_ops::pane_path_at_position(&app, &token) {
+                        if swap_pane_with_path(&mut app, path) {
+                            meta_dirty = true;
+                            hook_event = Some("after-swap-pane");
+                        }
+                    } else {
+                        app.status_message = Some((format!("swap-pane: can't find pane: {}", token), std::time::Instant::now(), None));
+                    }
                 }
                 CtrlReq::ResizePane(dir, amount) => {
-                    unzoom_if_zoomed(&mut app);
-                    match dir.as_str() {
-                        "U" | "D" => { resize_pane_vertical(&mut app, if dir == "U" { -(amount as i16) } else { amount as i16 }); }
-                        "L" | "R" => { resize_pane_horizontal(&mut app, if dir == "L" { -(amount as i16) } else { amount as i16 }); }
-                        _ => {}
+                    // A focused floating pane resizes itself (and its PTY) instead
+                    // of the tiled layout.
+                    let mut handled_float = false;
+                    {
+                        let win_w = app.last_window_area.width.max(10);
+                        let win_h = app.last_window_area.height.max(10);
+                        let win = &mut app.windows[app.active_idx];
+                        if let Some(fi) = win.floating_focus {
+                            if let Some(fp) = win.floating.get_mut(fi) {
+                                let d = amount as i16;
+                                match dir.as_str() {
+                                    "L" => fp.w = (fp.w as i16 - d).max(3) as u16,
+                                    "R" => fp.w = (fp.w as i16 + d).max(3) as u16,
+                                    "U" => fp.h = (fp.h as i16 - d).max(3) as u16,
+                                    "D" => fp.h = (fp.h as i16 + d).max(3) as u16,
+                                    _ => {}
+                                }
+                                fp.w = fp.w.min(win_w);
+                                fp.h = fp.h.min(win_h);
+                                let (nx, ny) = crate::floating::clamp_into(fp.x, fp.y, fp.w, fp.h, win_w, win_h);
+                                fp.x = nx; fp.y = ny;
+                                let inner_h = fp.h.saturating_sub(2).max(1);
+                                let inner_w = fp.w.saturating_sub(2).max(1);
+                                if fp.pane.last_rows != inner_h || fp.pane.last_cols != inner_w {
+                                    let _ = fp.pane.master.resize(portable_pty::PtySize { rows: inner_h, cols: inner_w, pixel_width: 0, pixel_height: 0 });
+                                    if let Ok(mut parser) = fp.pane.term.lock() { parser.screen_mut().set_size(inner_h, inner_w); }
+                                    fp.pane.last_rows = inner_h;
+                                    fp.pane.last_cols = inner_w;
+                                }
+                                handled_float = true;
+                            }
+                        }
                     }
-                    resize_all_panes(&mut app); meta_dirty = true;
-                    hook_event = Some("after-resize-pane");
+                    if handled_float {
+                        state_dirty = true;
+                    } else {
+                        unzoom_if_zoomed(&mut app);
+                        match dir.as_str() {
+                            "U" | "D" => { resize_pane_vertical(&mut app, if dir == "U" { -(amount as i16) } else { amount as i16 }); }
+                            "L" | "R" => { resize_pane_horizontal(&mut app, if dir == "L" { -(amount as i16) } else { amount as i16 }); }
+                            _ => {}
+                        }
+                        resize_all_panes(&mut app); meta_dirty = true;
+                        hook_event = Some("after-resize-pane");
+                    }
                 }
                 CtrlReq::SetBuffer(content) => {
                     app.paste_buffers.insert(0, content);
@@ -3125,11 +3400,26 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                 CtrlReq::JoinPane { src_win, src_pane, target_win, target_pane, horizontal }
                 | CtrlReq::MovePane { src_win, src_pane, target_win, target_pane, horizontal } => {
                     unzoom_if_zoomed(&mut app);
-                    // Resolve source window index (default: active window)
-                    let src_idx = src_win.unwrap_or(app.active_idx);
-                    // Resolve target window index (default: active window, but must differ from source)
-                    let raw_target_win = target_win.unwrap_or(app.active_idx);
-                    if src_idx < app.windows.len() && raw_target_win < app.windows.len() && src_idx != raw_target_win {
+                    // Resolve source/target display indices to Vec positions
+                    // (default: active window). win_pos honors gapped indices.
+                    let src_pos = match src_win { Some(d) => app.win_pos(d), None => Some(app.active_idx) };
+                    let tgt_pos = match target_win { Some(d) => app.win_pos(d), None => Some(app.active_idx) };
+                    // Surface an explicit error instead of silently doing nothing when the
+                    // target cannot be resolved (issue #437). psmux defaults base-index to 0,
+                    // so a tmux user typing `join-pane -t :2` on a 2-window session targets a
+                    // non-existent window; the old silent no-op made join-pane appear broken.
+                    if src_pos.is_none() {
+                        app.status_message = Some((format!("join-pane: can't find source window: {}", src_win.unwrap_or(0)), Instant::now(), None));
+                        meta_dirty = true;
+                    } else if tgt_pos.is_none() {
+                        app.status_message = Some((format!("join-pane: can't find window: {}", target_win.unwrap_or(0)), Instant::now(), None));
+                        meta_dirty = true;
+                    } else if src_pos == tgt_pos {
+                        app.status_message = Some(("join-pane: can't join a pane to its own window".to_string(), Instant::now(), None));
+                        meta_dirty = true;
+                    } else {
+                        let src_idx = src_pos.unwrap();
+                        let raw_target_win = tgt_pos.unwrap();
                         // Resolve source pane path within source window
                         let src_path = if let Some(pidx) = src_pane {
                             // Get Nth pane path in DFS order
@@ -3163,6 +3453,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                             let tgt = if src_empty && raw_target_win > src_idx { raw_target_win - 1 } else { raw_target_win };
                             if src_empty {
                                 app.windows.remove(src_idx);
+                                app.on_window_removed(src_idx);
                                 if app.active_idx >= app.windows.len() {
                                     app.active_idx = app.windows.len().saturating_sub(1);
                                 }
@@ -3241,8 +3532,8 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         let _ = fp.child.kill();
                     }
                 }
-                CtrlReq::RespawnPane(workdir, kill) => {
-                    respawn_active_pane(&mut app, Some(&*pty_system), workdir.as_deref(), kill)?;
+                CtrlReq::RespawnPane(workdir, kill, command, empty) => {
+                    respawn_active_pane(&mut app, Some(&*pty_system), workdir.as_deref(), kill, command.as_deref(), empty)?;
                     hook_event = Some("after-respawn-pane");
                 }
                 CtrlReq::BindKey(table_name, key, command, repeat) => {
@@ -3578,7 +3869,11 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                 }
                 CtrlReq::MoveWindow(target) => {
                     if let Some(t) = target {
-                        if t < app.windows.len() && app.active_idx != t {
+                        if app.window_indices_valid() {
+                            // t is a display index; give it to the active window.
+                            app.move_active_window_to_index(t);
+                        } else if t < app.windows.len() && app.active_idx != t {
+                            // legacy Vec-position move (mock AppState)
                             let win = app.windows.remove(app.active_idx);
                             let insert_idx = if t > app.active_idx { t - 1 } else { t };
                             app.windows.insert(insert_idx.min(app.windows.len()), win);
@@ -3586,9 +3881,14 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         }
                     }
                 }
-                CtrlReq::SwapWindow(target) => {
-                    if target < app.windows.len() && app.active_idx != target {
-                        app.windows.swap(app.active_idx, target);
+                CtrlReq::SwapWindow(src, target) => {
+                    // Both are display indices; map to Vec positions honoring gaps.
+                    // The two windows trade Vec positions while `window_indices`
+                    // stays put, so they exchange display numbers (tmux swap-window).
+                    let spos = match src { Some(d) => app.win_pos(d).unwrap_or(d), None => app.active_idx };
+                    let tpos = app.win_pos(target).unwrap_or(target);
+                    if spos != tpos && spos < app.windows.len() && tpos < app.windows.len() {
+                        app.windows.swap(spos, tpos);
                     }
                 }
                 CtrlReq::LinkWindow(src_idx_opt, dst_idx_opt) => {
@@ -3599,18 +3899,23 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     if src < app.windows.len() {
                         let src_id = app.windows[src].id;
                         let src_name = app.windows[src].name.clone();
-                        let dst = dst_idx_opt.unwrap_or(app.windows.len());
                         let pty_system = portable_pty::native_pty_system();
-                        match crate::pane::create_window(&*pty_system, &mut app, None, None) {
+                        match crate::pane::create_window(&*pty_system, &mut app, None, None, false) {
                             Ok(()) => {
                                 let new_idx = app.windows.len() - 1;
                                 app.windows[new_idx].linked_from = Some(src_id);
                                 app.windows[new_idx].name = src_name;
-                                if dst < new_idx {
-                                    let win = app.windows.remove(new_idx);
-                                    app.windows.insert(dst, win);
-                                    if app.active_idx > dst && app.active_idx <= new_idx {
-                                        app.active_idx = app.active_idx.saturating_sub(1);
+                                if let Some(dst) = dst_idx_opt {
+                                    if app.window_indices_valid() {
+                                        // dst is a display index; place the newly
+                                        // created (active) linked window there.
+                                        app.move_active_window_to_index(dst);
+                                    } else if dst < new_idx {
+                                        let win = app.windows.remove(new_idx);
+                                        app.windows.insert(dst, win);
+                                        if app.active_idx > dst && app.active_idx <= new_idx {
+                                            app.active_idx = app.active_idx.saturating_sub(1);
+                                        }
                                     }
                                 }
                                 resize_all_panes(&mut app);
@@ -3628,8 +3933,10 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                 }
                 CtrlReq::UnlinkWindow => {
                     if app.windows.len() > 1 {
-                        let mut win = app.windows.remove(app.active_idx);
+                        let removed_pos = app.active_idx;
+                        let mut win = app.windows.remove(removed_pos);
                         kill_all_children(&mut win.root);
+                        app.on_window_removed(removed_pos);
                         if app.active_idx >= app.windows.len() {
                             app.active_idx = app.windows.len() - 1;
                         }
@@ -3646,19 +3953,41 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     let mut output = String::new();
                     for (i, win) in app.windows.iter().enumerate() {
                         if win.name.contains(&pattern) {
-                            output.push_str(&format!("{}: {} []\n", i + app.window_base_index, win.name));
+                            output.push_str(&format!("{}: {} []\n", app.win_display_index(i), win.name));
                         }
                     }
                     let _ = resp.send(output);
                 }
                 CtrlReq::PipePane(cmd, stdin, stdout, toggle) => {
+                    // The `-t` target (if any) was temp-focused by the connection
+                    // layer before this request ran, so the active pane here IS the
+                    // requested target pane (issue #440 defect 2). The pipe binds to
+                    // this concrete pane_id and keeps receiving that pane's output
+                    // even after focus moves elsewhere.
                     let win = &app.windows[app.active_idx];
                     let pane_id = get_active_pane_id(&win.root, &win.active_path).unwrap_or(0);
                     let has_existing = app.pipe_panes.iter().any(|p| p.pane_id == pane_id);
-                    
+
+                    // Drop any writer this pane's reader thread was teeing to
+                    // (issue #440). Dropping the ChildStdin closes the pipe so the
+                    // child sees EOF; the count gate is kept in sync so idle panes
+                    // pay nothing.
+                    let unregister_writer = |pid: usize| {
+                        if let Ok(mut writers) = crate::types::PIPE_WRITERS.lock() {
+                            let before = writers.len();
+                            writers.retain(|(id, _)| *id != pid);
+                            let removed = before - writers.len();
+                            if removed > 0 {
+                                crate::types::PIPE_PANE_COUNT
+                                    .fetch_sub(removed, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    };
+
                     if cmd.is_empty() {
                         // No command: close any existing pipe on this pane
                         if let Some(idx) = app.pipe_panes.iter().position(|p| p.pane_id == pane_id) {
+                            unregister_writer(pane_id);
                             if let Some(ref mut proc) = app.pipe_panes[idx].process {
                                 let _ = proc.kill();
                             }
@@ -3667,6 +3996,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     } else if toggle && has_existing {
                         // -o flag with existing pipe: close it (toggle off), don't start new
                         if let Some(idx) = app.pipe_panes.iter().position(|p| p.pane_id == pane_id) {
+                            unregister_writer(pane_id);
                             if let Some(ref mut proc) = app.pipe_panes[idx].process {
                                 let _ = proc.kill();
                             }
@@ -3675,6 +4005,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     } else {
                         // Close any existing pipe first (replace)
                         if let Some(idx) = app.pipe_panes.iter().position(|p| p.pane_id == pane_id) {
+                            unregister_writer(pane_id);
                             if let Some(ref mut proc) = app.pipe_panes[idx].process {
                                 let _ = proc.kill();
                             }
@@ -3682,7 +4013,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         }
                         // Start new pipe
                         let (shell_prog, shell_args) = crate::commands::resolve_run_shell();
-                        let process = {
+                        let mut process = {
                             let mut c = std::process::Command::new(&shell_prog);
                             for a in &shell_args { c.arg(a); }
                             c.arg(&cmd);
@@ -3692,7 +4023,25 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                             { use crate::platform::HideWindowCommandExt; c.hide_window(); }
                             c.spawn().ok()
                         };
-                        
+
+                        // Issue #440: hand the child's stdin to this pane's reader
+                        // thread so pane output is actually fed to the pipe command.
+                        // Without this the child blocked on an empty pipe forever and
+                        // the sink stayed 0 bytes. Only the output direction (`-O` /
+                        // default) registers a writer; `-I` (child stdout -> pane
+                        // input) is unchanged.
+                        if stdout {
+                            if let Some(child) = process.as_mut() {
+                                if let Some(stdin_handle) = child.stdin.take() {
+                                    if let Ok(mut writers) = crate::types::PIPE_WRITERS.lock() {
+                                        writers.push((pane_id, stdin_handle));
+                                        crate::types::PIPE_PANE_COUNT
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                        }
+
                         app.pipe_panes.push(PipePaneState {
                             pane_id,
                             process,
@@ -3773,6 +4122,14 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     if app.latest_client_id == Some(target_cid) {
                         app.latest_client_id = app.client_registry.keys().max().copied();
                     }
+                    // Send a clean DETACH directive first so the client exits instead
+                    // of treating the stream drop as a transient disconnect and
+                    // reconnecting. Only wait if the directive was actually queued; a
+                    // failed send means the client is already gone, so blocking the
+                    // server loop would buy nothing.
+                    if crate::types::send_directive_to_client(target_cid, "DETACH") {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                     // Shut down the TCP stream to force disconnect
                     crate::types::shutdown_client_stream(target_cid);
                     // Recompute effective size from remaining clients
@@ -3807,8 +4164,12 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         .find(|(_, ci)| ci.tty_name == tty)
                         .map(|(cid, _)| *cid);
                     if let Some(cid) = target_cid {
-                        if kill_parent {
-                            crate::types::send_directive_to_client(cid, "DETACH-KILL-PARENT");
+                        // Send a clean directive first so the client exits instead of
+                        // reconnecting on the stream drop. -P also kills the parent.
+                        // Only wait if the directive was actually queued; a failed send
+                        // means the client is already gone.
+                        let directive = if kill_parent { "DETACH-KILL-PARENT" } else { "DETACH" };
+                        if crate::types::send_directive_to_client(cid, directive) {
                             std::thread::sleep(Duration::from_millis(50));
                         }
                         app.client_sizes.remove(&cid);
@@ -3837,12 +4198,15 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         .filter(|(cid, _)| **cid != except_cid)
                         .map(|(cid, ci)| (*cid, ci.tty_name.clone()))
                         .collect();
-                    for (cid, _tty) in &targets {
-                        if kill_parent {
-                            crate::types::send_directive_to_client(*cid, "DETACH-KILL-PARENT");
-                        }
+                    // Send a clean directive to each target first so they exit instead
+                    // of reconnecting on the stream drop. -P also kills the parent.
+                    let directive = if kill_parent { "DETACH-KILL-PARENT" } else { "DETACH" };
+                    let mut any_sent = false;
+                    for (cid, _) in &targets {
+                        any_sent |= crate::types::send_directive_to_client(*cid, directive);
                     }
-                    if kill_parent && !targets.is_empty() {
+                    // Only wait if at least one directive was actually queued.
+                    if any_sent {
                         std::thread::sleep(Duration::from_millis(50));
                     }
                     for (cid, tty) in &targets {
@@ -3886,12 +4250,15 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     let targets: Vec<(u64, String)> = app.client_registry.iter()
                         .map(|(cid, ci)| (*cid, ci.tty_name.clone()))
                         .collect();
+                    // Send a clean directive to each client first so they exit instead
+                    // of reconnecting on the stream drop. -P also kills the parent.
+                    let directive = if kill_parent { "DETACH-KILL-PARENT" } else { "DETACH" };
+                    let mut any_sent = false;
                     for (cid, _) in &targets {
-                        if kill_parent {
-                            crate::types::send_directive_to_client(*cid, "DETACH-KILL-PARENT");
-                        }
+                        any_sent |= crate::types::send_directive_to_client(*cid, directive);
                     }
-                    if kill_parent && !targets.is_empty() {
+                    // Only wait if at least one directive was actually queued.
+                    if any_sent {
                         std::thread::sleep(Duration::from_millis(50));
                     }
                     for (cid, tty) in &targets {
@@ -4235,6 +4602,70 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     }
                     state_dirty = true;
                 }
+                CtrlReq::NewFloat { command, x, y, w, h, border, title, start_dir, detached, empty, resp } => {
+                    // A floating pane (tmux new-pane): a PTY-backed pane rendered
+                    // over the active window's tiled layout. Flags match tmux:
+                    // -x/-y are SIZE, -X/-Y are POSITION. Reuses the popup pane
+                    // constructor for all PTY/vt100/reader-thread infrastructure.
+                    let win_w = app.last_window_area.width.max(10);
+                    let win_h = app.last_window_area.height.max(10);
+                    let (dw, dh) = crate::floating::default_size(win_w, win_h);
+                    // Panic-free clamp: min then max (win_w/win_h are >= 10 above).
+                    let fw = w.unwrap_or(dw).min(win_w).max(3);
+                    let fh = h.unwrap_or(dh).min(win_h).max(3);
+                    // Position via -X/-Y (top-left); else centred (tmux default).
+                    let (fx, fy) = if x.is_some() || y.is_some() {
+                        crate::floating::clamp_into(x.unwrap_or(0), y.unwrap_or(0), fw, fh, win_w, win_h)
+                    } else {
+                        crate::floating::resolve_position("centre", win_w, win_h, fw, fh)
+                    };
+                    let sd = start_dir.map(|d| expand_format(&d, &app)).filter(|d| !d.is_empty());
+                    let inner_h = fh.saturating_sub(2).max(1);
+                    let inner_w = fw.saturating_sub(2).max(1);
+                    let pane_id = app.next_pane_id;
+                    // -E: an empty pane has no process (blank until respawn-pane).
+                    let pane_opt = if empty {
+                        crate::popup::create_empty_pane(inner_h, inner_w, pane_id)
+                    } else {
+                        crate::popup::create_popup_pane(
+                            &command,
+                            sd.as_deref(),
+                            inner_h,
+                            inner_w,
+                            pane_id,
+                            &app.session_name,
+                            &app.environment,
+                        )
+                    };
+                    if let Some(mut pane) = pane_opt {
+                        app.next_pane_id += 1;
+                        let title_str = title.clone().unwrap_or_default();
+                        if !title_str.is_empty() {
+                            pane.title = title_str.clone();
+                            pane.title_locked = true;
+                        }
+                        let border_style = if border.is_empty() { "single".to_string() } else { border.clone() };
+                        let fp = crate::types::FloatingPane {
+                            pane,
+                            x: fx, y: fy, w: fw, h: fh,
+                            border: border_style,
+                            id: pane_id,
+                            title: title_str,
+                            position: None,
+                        };
+                        let win = &mut app.windows[app.active_idx];
+                        win.floating.push(fp);
+                        if !detached {
+                            win.floating_focus = Some(win.floating.len() - 1);
+                        }
+                        state_dirty = true;
+                        // -P: print the new pane id (tmux new-pane -P).
+                        if let Some(r) = resp { let _ = r.send(format!("%{}", pane_id)); }
+                    } else {
+                        app.status_message = Some(("new-pane: failed to start pane".to_string(), std::time::Instant::now(), None));
+                        if let Some(r) = resp { let _ = r.send(String::new()); }
+                    }
+                }
                 CtrlReq::ConfirmBefore(prompt, cmd) => {
                     let prompt_text = if prompt.is_empty() {
                         format!("Confirm: {}? (y/n)", cmd)
@@ -4255,10 +4686,42 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     state_dirty = true;
                 }
                 CtrlReq::ResizePaneAbsolute(axis, size) => {
-                    unzoom_if_zoomed(&mut app);
-                    resize_pane_absolute(&mut app, &axis, size);
-                    resize_all_panes(&mut app);
-                    hook_event = Some("after-resize-pane");
+                    // tmux: resize-pane -x/-y sets the focused float's absolute
+                    // OUTER size (and its PTY) instead of the tiled pane.
+                    let mut handled_float = false;
+                    {
+                        let win_w = app.last_window_area.width.max(10);
+                        let win_h = app.last_window_area.height.max(10);
+                        let win = &mut app.windows[app.active_idx];
+                        if let Some(fi) = win.floating_focus {
+                            if let Some(fp) = win.floating.get_mut(fi) {
+                                match axis.as_str() {
+                                    "x" => fp.w = size.max(3).min(win_w),
+                                    "y" => fp.h = size.max(3).min(win_h),
+                                    _ => {}
+                                }
+                                let (nx, ny) = crate::floating::clamp_into(fp.x, fp.y, fp.w, fp.h, win_w, win_h);
+                                fp.x = nx; fp.y = ny;
+                                let inner_h = fp.h.saturating_sub(2).max(1);
+                                let inner_w = fp.w.saturating_sub(2).max(1);
+                                if fp.pane.last_rows != inner_h || fp.pane.last_cols != inner_w {
+                                    let _ = fp.pane.master.resize(portable_pty::PtySize { rows: inner_h, cols: inner_w, pixel_width: 0, pixel_height: 0 });
+                                    if let Ok(mut parser) = fp.pane.term.lock() { parser.screen_mut().set_size(inner_h, inner_w); }
+                                    fp.pane.last_rows = inner_h;
+                                    fp.pane.last_cols = inner_w;
+                                }
+                                handled_float = true;
+                            }
+                        }
+                    }
+                    if handled_float {
+                        state_dirty = true;
+                    } else {
+                        unzoom_if_zoomed(&mut app);
+                        resize_pane_absolute(&mut app, &axis, size);
+                        resize_all_panes(&mut app);
+                        hook_event = Some("after-resize-pane");
+                    }
                 }
                 CtrlReq::ResizePanePercent(axis, pct) => {
                     unzoom_if_zoomed(&mut app);
@@ -4404,8 +4867,8 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     }
                 }
                 CtrlReq::RespawnWindow => {
-                    // Kill all panes in the active window and respawn	
-                    respawn_active_pane(&mut app, Some(&*pty_system), None, true)?;
+                    // Kill all panes in the active window and respawn
+                    respawn_active_pane(&mut app, Some(&*pty_system), None, true, None, false)?;
                     state_dirty = true;
                 }
                 CtrlReq::PopupInput(data) => {
@@ -4612,8 +5075,9 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                 }
                 CtrlReq::ControlDeregister { client_id } => {
                     app.control_clients.remove(&client_id);
-                    app.client_registry.remove(&client_id);
-                    app.attached_clients = app.attached_clients.saturating_sub(1);
+                    // Idempotent reap keeps the counter in lock-step with the
+                    // registry even if a control client is deregistered twice.
+                    app.reap_client(client_id);
                 }
                 CtrlReq::CustomizeMode => {
                     let options = crate::server::option_catalog::build_option_list(&app);
@@ -4920,7 +5384,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
             };
             let cursor_style_code = crate::rendering::configured_cursor_code();
             let _ = std::fmt::Write::write_fmt(&mut combined_buf, format_args!(
-                "{{\"layout\":{},\"windows\":{},\"prefix\":\"{}\",\"prefix2\":\"{}\",\"tree\":{},\"base_index\":{},\"pane_base_index\":{},\"prediction_dimming\":{},\"status_style\":\"{}\",\"status_left\":\"{}\",\"status_right\":\"{}\",\"pane_border_style\":\"{}\",\"pane_active_border_style\":\"{}\",\"pane_border_hover_style\":\"{}\",\"wsf\":\"{}\",\"wscf\":\"{}\",\"wss\":\"{}\",\"ws_style\":\"{}\",\"wsc_style\":\"{}\",\"clock_mode\":{},\"bindings\":{},\"status_left_length\":{},\"status_right_length\":{},\"status_lines\":{},\"status_format\":{},\"mode_style\":\"{}\",\"message_style\":\"{}\",\"status_position\":\"{}\",\"status_justify\":\"{}\",\"cursor_style_code\":{},\"status_visible\":{},\"repeat_time\":{},\"zoomed\":{},\"pwsh_mouse_selection\":{},\"mouse_selection\":{},\"paste_detection\":{},\"choose_tree_preview\":{},\"scroll_enter_copy_mode\":{}}}",
+                "{{\"layout\":{},\"windows\":{},\"prefix\":\"{}\",\"prefix2\":\"{}\",\"tree\":{},\"base_index\":{},\"pane_base_index\":{},\"prediction_dimming\":{},\"status_style\":\"{}\",\"status_left\":\"{}\",\"status_right\":\"{}\",\"pane_border_style\":\"{}\",\"pane_active_border_style\":\"{}\",\"pane_border_hover_style\":\"{}\",\"wsf\":\"{}\",\"wscf\":\"{}\",\"wss\":\"{}\",\"ws_style\":\"{}\",\"wsc_style\":\"{}\",\"clock_mode\":{},\"bindings\":{},\"status_left_length\":{},\"status_right_length\":{},\"status_lines\":{},\"status_format\":{},\"mode_style\":\"{}\",\"message_style\":\"{}\",\"status_position\":\"{}\",\"status_justify\":\"{}\",\"cursor_style_code\":{},\"status_visible\":{},\"repeat_time\":{},\"zoomed\":{},\"pwsh_mouse_selection\":{},\"mouse_selection\":{},\"paste_detection\":{},\"choose_tree_preview\":{},\"scroll_enter_copy_mode\":{},\"bold_is_bright\":{}}}",
                 layout_json, cached_windows_json, cached_prefix_str, cached_prefix2_str, cached_tree_json, cached_base_index, app.pane_base_index, cached_pred_dim, ss_escaped, sl_expanded, sr_expanded, pbs_escaped, pabs_escaped, pbhs_escaped, wsf_escaped, wscf_escaped, wss_escaped, ws_style_escaped, wsc_style_escaped,
                 matches!(app.mode, Mode::ClockMode), cached_bindings_json,
                 app.status_left_length, app.status_right_length, app.status_lines, status_format_json,
@@ -4932,7 +5396,11 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                 app.paste_detection,
                 app.choose_tree_preview,
                 app.scroll_enter_copy_mode,
+                app.bold_is_bright,
             ));
+            // #451: append status-bar style options dropped in the
+            // app.rs->client.rs modularization.
+            helpers::append_extra_style_json(&mut combined_buf, &app);
             // Inject overlay state (popup, menu, confirm, display_panes)
             {
                 // Inject clock_colour if set
@@ -4959,6 +5427,19 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                         combined_buf.push('}');
                     }
                 }
+                // Inject pane-border-lines independently — it may be set
+                // without pane-border-status.
+                if let Some(pbl) = app.user_options.get("pane-border-lines") {
+                    if combined_buf.ends_with('}') {
+                        combined_buf.pop();
+                        combined_buf.push_str(",\"pane_border_lines\":\"");
+                        combined_buf.push_str(&json_escape_string(pbl));
+                        combined_buf.push('"');
+                        combined_buf.push('}');
+                    }
+                }
+                helpers::append_copy_ln_json(&app, &mut combined_buf);
+                helpers::append_floats_json(&app, &mut combined_buf);
                 // set-titles: when on, expand set-titles-string and ship
                 // it so the client emits OSC 0 to its host terminal.
                 if app.set_titles && combined_buf.ends_with('}') {
@@ -5026,7 +5507,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
             crate::types::push_frame(&combined_buf);
         }
         // ── Status-interval timer: fire hooks periodically ──
-        if app.status_interval > 0 {
+        if app.should_run_status_interval_timer() {
             let elapsed = app.last_status_interval_fire.elapsed().as_secs();
             if elapsed >= app.status_interval {
                 app.last_status_interval_fire = std::time::Instant::now();
@@ -5135,9 +5616,41 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                 state_dirty = true;
             }
         }
+        // Reap exited floating panes (tmux new-pane) across all windows: a float
+        // whose child process has exited is removed, and the focus index is
+        // fixed up so it never dangles past the end of the vec.
+        for win in app.windows.iter_mut() {
+            if win.floating.is_empty() { continue; }
+            let before = win.floating.len();
+            win.floating.retain_mut(|fp| !matches!(fp.pane.child.try_wait(), Ok(Some(_))));
+            if win.floating.len() != before {
+                // Simplest correct focus fix: focus the last remaining float, or
+                // drop focus entirely when none remain.
+                win.floating_focus = if win.floating.is_empty() {
+                    None
+                } else {
+                    Some(win.floating.len() - 1)
+                };
+                state_dirty = true;
+            }
+        }
         // Check if all windows/panes have exited (throttled to every 250ms)
         if last_reap.elapsed() >= Duration::from_millis(100) {
             last_reap = Instant::now();
+            // #450: self-heal the warm pane pool.  The spare shell can die
+            // while idling (shell crash, external kill, dead conhost); the
+            // consume-time gate in create_window/split then falls back to a
+            // cold spawn, but replacing the corpse here keeps the next
+            // new-window on the instant warm path.
+            let warm_dead = app.warm_pane.as_mut()
+                .map(|wp| !crate::pane::warm_pane_is_live(wp))
+                .unwrap_or(false);
+            if warm_dead {
+                if let Some(mut dead) = app.warm_pane.take() { dead.child.kill().ok(); }
+                if let Ok(nw) = spawn_warm_pane(&*pty_system, &mut app) {
+                    app.warm_pane = Some(nw);
+                }
+            }
             // Snapshot per-window state BEFORE reap so we can diff and emit
             // accurate %window-close / %layout-change / %window-pane-changed
             // notifications to control-mode clients (iTerm2 etc.).  Without

@@ -52,6 +52,46 @@ pub(crate) fn serialize_bindings_json(app: &AppState) -> String {
 
 /// Escape a string for embedding inside a JSON double-quoted value.
 /// Handles backslashes, double-quotes, and control characters.
+/// Append the copy-mode-line-numbers state fields to a JSON object buffer that
+/// currently ends with `}`. Emits nothing when the option is unset or `off`.
+/// Ships the option value, the active pane's scrollback size (for absolute /
+/// hybrid numbering), and the optional gutter styles.
+pub(crate) fn append_copy_ln_json(app: &AppState, buf: &mut String) {
+    let Some(cln) = app.user_options.get("copy-mode-line-numbers") else { return; };
+    if cln == "off" || !buf.ends_with('}') { return; }
+    let hsize = app.windows.get(app.active_idx)
+        .and_then(|win| crate::tree::active_pane(&win.root, &win.active_path))
+        .and_then(|p| p.term.lock().ok().map(|g| g.screen().scrollback_filled()))
+        .unwrap_or(0);
+    buf.pop();
+    buf.push_str(",\"copy_mode_line_numbers\":\"");
+    buf.push_str(&json_escape_string(cln));
+    buf.push_str("\",\"copy_hsize\":");
+    buf.push_str(&hsize.to_string());
+    if let Some(st) = app.user_options.get("copy-mode-line-number-style") {
+        buf.push_str(",\"copy_mode_line_number_style\":\"");
+        buf.push_str(&json_escape_string(st));
+        buf.push('"');
+    }
+    if let Some(st) = app.user_options.get("copy-mode-current-line-number-style") {
+        buf.push_str(",\"copy_mode_current_line_number_style\":\"");
+        buf.push_str(&json_escape_string(st));
+        buf.push('"');
+    }
+    buf.push('}');
+}
+
+/// Append the active window's floating-pane overlays to a JSON object buffer
+/// that currently ends with `}`. Emits nothing when there are no floats.
+pub(crate) fn append_floats_json(app: &AppState, buf: &mut String) {
+    if !buf.ends_with('}') { return; }
+    let frag = crate::popup::serialize_floats_json(app);
+    if frag.is_empty() { return; }
+    buf.pop();
+    buf.push_str(&frag);
+    buf.push('}');
+}
+
 pub(crate) fn json_escape_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for c in s.chars() {
@@ -68,6 +108,33 @@ pub(crate) fn json_escape_string(s: &str) -> String {
         }
     }
     out
+}
+
+/// Inject the status-bar style options that were dropped when the monolithic
+/// `app.rs` renderer was split into the modular client (regression from the
+/// modularization refactor, issue #451). The client only ever received
+/// `ws_style`/`wsc_style`, so `status-left-style`, `status-right-style`, and
+/// `window-status-{activity,bell,last}-style` never reached the renderer and had
+/// no effect. These are appended to the already-built render-state JSON object
+/// the same way `clock_colour` and the pane-border extras are (pop the trailing
+/// `}`, add fields, re-close), so the giant format-string arg list is untouched.
+pub(crate) fn append_extra_style_json(buf: &mut String, app: &AppState) {
+    if !buf.ends_with('}') { return; }
+    buf.pop();
+    for (key, raw) in [
+        ("status_left_style", &app.status_left_style),
+        ("status_right_style", &app.status_right_style),
+        ("wsa_style", &app.window_status_activity_style),
+        ("wsb_style", &app.window_status_bell_style),
+        ("wsl_style", &app.window_status_last_style),
+    ] {
+        buf.push_str(",\"");
+        buf.push_str(key);
+        buf.push_str("\":\"");
+        buf.push_str(&json_escape_string(&crate::format::expand_format(raw, app)));
+        buf.push('"');
+    }
+    buf.push('}');
 }
 
 /// Build windows JSON with pre-expanded tab_text for each window.
@@ -87,7 +154,10 @@ pub(crate) fn list_windows_json_with_tabs(app: &AppState) -> io::Result<String> 
             name: w.name.clone(),
             active: is_active,
             activity: w.activity_flag,
+            bell: w.bell_flag,
+            last: i == app.last_window_idx,
             tab_text: tab,
+            idx: app.win_display_index(i),
         });
     }
     serde_json::to_string(&v)
@@ -506,3 +576,7 @@ pub(crate) const TMUX_COMMANDS: &[&str] = &[
     "unlink-window (unlinkw)",
     "wait-for (wait)",
 ];
+
+#[cfg(test)]
+#[path = "../../tests-rs/test_issue451_status_styles.rs"]
+mod tests_issue451_status_styles;

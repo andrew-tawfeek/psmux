@@ -114,6 +114,7 @@ pub fn create_popup_pane(
                 bell_pending.clone(),
                 cpr_pending.clone(),
                 output_ring.clone(),
+                pane_id,
             );
         }
         Err(e) => {
@@ -166,6 +167,70 @@ pub fn create_popup_pane(
         pane_style: None,
         squelch_until: None,
         output_ring,
+    })
+}
+
+// ── Empty (childless) panes ─────────────────────────────────────────
+
+/// A stand-in `Child` for an empty pane (tmux `-E`), which has no process.
+/// `try_wait` always reports "still running" so the pane is never reaped, and
+/// `kill` is a no-op. This lets a pane exist with a live PTY but no command,
+/// exactly like a tmux empty pane, until `respawn-pane` gives it a command.
+#[derive(Debug, Clone)]
+pub struct NullChild;
+
+impl portable_pty::ChildKiller for NullChild {
+    fn kill(&mut self) -> std::io::Result<()> { Ok(()) }
+    fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> { Box::new(NullChild) }
+}
+
+impl portable_pty::Child for NullChild {
+    fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> { Ok(None) }
+    fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> { Ok(portable_pty::ExitStatus::with_exit_code(0)) }
+    fn process_id(&self) -> Option<u32> { None }
+    #[cfg(windows)]
+    fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> { None }
+}
+
+/// Create an EMPTY pane (tmux `-E`): a PTY-backed `Pane` with NO child process.
+/// It renders blank and ignores input until `respawn-pane` gives it a command.
+/// No reader thread is spawned since there is never any output.
+pub fn create_empty_pane(rows: u16, cols: u16, pane_id: usize) -> Option<Pane> {
+    let pty_sys = portable_pty::native_pty_system();
+    let pty_size = portable_pty::PtySize { rows, cols, pixel_width: 0, pixel_height: 0 };
+    let pair = pty_sys.openpty(pty_size).ok()?;
+    let pty_writer = pair.master.take_writer().ok()?;
+    // Drop the slave: with no child attached the pty stays inert; we never read.
+    drop(pair.slave);
+    let term: Arc<Mutex<vt100::Parser>> = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, 0)));
+    let epoch = std::time::Instant::now() - std::time::Duration::from_secs(2);
+    Some(Pane {
+        master: pair.master,
+        writer: pty_writer,
+        child: Box::new(NullChild),
+        term,
+        last_rows: rows,
+        last_cols: cols,
+        id: pane_id,
+        title: String::new(),
+        title_locked: false,
+        child_pid: None,
+        data_version: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        last_title_check: epoch,
+        last_infer_title: epoch,
+        dead: false,
+        last_text_input: None,
+        last_special_key: None,
+        vt_bridge_cache: None,
+        vti_mode_cache: None,
+        mouse_input_cache: None,
+        cursor_shape: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(crate::pane::CURSOR_SHAPE_UNSET)),
+        bell_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        cpr_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        copy_state: None,
+        pane_style: None,
+        squelch_until: None,
+        output_ring: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
     })
 }
 
@@ -342,6 +407,68 @@ pub fn serialize_popup_overlay(app: &AppState) -> String {
             out.push_str(",\"display_panes\":false");
         }
     }
+    out
+}
+
+/// Serialize the active window's floating panes into a JSON fragment
+/// (`,"floats":[{x,y,w,h,border,focused,title,rows}]`) for the client to draw
+/// as positioned overlays. Returns an empty string when there are no floats.
+/// Only the active window's floats are emitted, so non-active windows' floats
+/// are correctly hidden.
+pub fn serialize_floats_json(app: &AppState) -> String {
+    use crate::server::helpers::json_escape_string;
+    let win = match app.windows.get(app.active_idx) {
+        Some(w) => w,
+        None => return String::new(),
+    };
+    if win.floating.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(",\"floats\":[");
+    for (i, fp) in win.floating.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let inner_h = fp.h.saturating_sub(2);
+        let inner_w = fp.w.saturating_sub(2);
+        let focused = win.floating_focus == Some(i);
+        let _ = std::fmt::Write::write_fmt(
+            &mut out,
+            format_args!(
+                "{{\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"border\":\"{}\",\"focused\":{},\"title\":\"",
+                fp.x, fp.y, fp.w, fp.h, json_escape_string(&fp.border), focused
+            ),
+        );
+        out.push_str(&json_escape_string(&fp.title));
+        out.push_str("\",\"rows\":[");
+        if let Ok(parser) = fp.pane.term.lock() {
+            let rows_data = serialize_screen_rows(parser.screen(), inner_h, inner_w);
+            for (j, row) in rows_data.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                out.push_str("{\"runs\":[");
+                for (k, run) in row.runs.iter().enumerate() {
+                    if k > 0 {
+                        out.push(',');
+                    }
+                    out.push_str("{\"text\":\"");
+                    json_esc_inline(&run.text, &mut out);
+                    out.push_str("\",\"fg\":\"");
+                    out.push_str(&run.fg);
+                    out.push_str("\",\"bg\":\"");
+                    out.push_str(&run.bg);
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut out,
+                        format_args!("\",\"flags\":{},\"width\":{}}}", run.flags, run.width),
+                    );
+                }
+                out.push_str("]}");
+            }
+        }
+        out.push_str("]}");
+    }
+    out.push(']');
     out
 }
 
