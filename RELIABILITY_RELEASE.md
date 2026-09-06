@@ -22,15 +22,18 @@ custom fork build, not an official upstream release.
 - Panics append diagnostics without deleting registration. Session-ID allocation
   validates lock ownership and counter persistence instead of stealing old locks.
 - Build provenance refreshes after source changes and linked-worktree changes.
+- New clients do not claim legacy warm servers during an upgrade; they start
+  fresh servers while existing named sessions remain connectable.
 
 ## Verification
 
-The preceding candidate with identical runtime source passed all Cargo target
+The core reliability candidate passed all Cargo target
 checks, 196 targeted tests across 27 reviewed modules, four discovery fault cases,
 and 55 isolated lifecycle/load commands. Runtime checks included rejected
 respawns, live-owner rename collision, inherited namespace routing, warm-pane
 creation, a nonreading pipe sink, output flood, and cancellation. Existing user
-processes and registry files were unchanged. The versioned release is rebuilt
+processes and registry files were unchanged. Four additional scratch-registry
+tests cover the legacy warm compatibility gate. The versioned release is rebuilt
 from its tagged source and checked again before installation.
 
 The full upstream suite is reserved for CI or a disposable Windows environment:
@@ -57,8 +60,8 @@ only their own test processes.
 Replacing executable files does not change servers already running in memory.
 Keep active servers alive to preserve their programs; recreating panes can restore
 layout and working directories but cannot restore arbitrary process memory or
-unsaved application state. An idle legacy warm server should be retired with
-its exact identity verified so new sessions cannot claim an old-code standby.
+unsaved application state. New clients bypass legacy warm servers rather than
+claiming old code or risking a concurrent claim during standby retirement.
 
 Overload returns a visible error or disconnects a slow consumer. A timed-out
 command has an unknown outcome and should not be blindly retried if it changes
