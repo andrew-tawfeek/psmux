@@ -16,9 +16,20 @@ pub fn emit_osc52<W: Write>(writer: &mut W, text: &str) {
     let _ = writer.flush();
 }
 
-pub fn enter_copy_mode(app: &mut AppState) { 
-    app.mode = Mode::CopyMode; 
-    app.copy_scroll_offset = 0;
+pub fn enter_copy_mode(app: &mut AppState) {
+    app.mode = Mode::CopyMode;
+    // Start at the view currently on screen: with a direct-scrolled pane
+    // (scroll-enter-copy-mode off, #193) the parser's scrollback is nonzero
+    // while no copy state exists yet, and copy mode must keep that view —
+    // an offset of 0 here would render live content but yank against the
+    // scrolled rows.  At the live bottom this is the usual 0.  Every later
+    // path keeps the two in sync (scroll_copy_up/down, exit_copy_mode).
+    app.copy_scroll_offset = {
+        let win = &app.windows[app.active_idx];
+        active_pane(&win.root, &win.active_path)
+            .and_then(|p| p.term.lock().ok().map(|t| t.screen().scrollback()))
+            .unwrap_or(0)
+    };
     app.copy_selection_mode = crate::types::SelectionMode::Char;
     app.copy_anchor = None;
     // Initialize copy_pos from the terminal cursor so the cursor is
@@ -30,6 +41,9 @@ pub fn enter_copy_mode(app: &mut AppState) {
     app.copy_register_pending = false;
     app.copy_register = None;
     app.copy_count = None;
+    app.copy_mark = None;
+    app.copy_last_jump = None;
+    app.copy_refresh_live = false;
     // Mark the active pane as being in copy mode (pane-local state).
     save_copy_state_to_pane(app);
 }
@@ -78,6 +92,8 @@ pub fn save_copy_state_to_pane(app: &mut AppState) {
         text_object_pending: app.copy_text_object_pending,
         register_pending: app.copy_register_pending,
         register: app.copy_register,
+        mark: app.copy_mark,
+        last_jump: app.copy_last_jump,
         in_search,
         search_input,
         search_input_forward,
@@ -110,6 +126,8 @@ pub fn restore_copy_state_from_pane(app: &mut AppState) {
         app.copy_text_object_pending = s.text_object_pending;
         app.copy_register_pending = s.register_pending;
         app.copy_register = s.register;
+        app.copy_mark = s.mark;
+        app.copy_last_jump = s.last_jump;
         if s.in_search {
             app.mode = Mode::CopySearch { input: s.search_input, forward: s.search_input_forward };
         } else {
@@ -140,6 +158,62 @@ pub fn switch_with_copy_save<F: FnOnce(&mut AppState)>(app: &mut AppState, switc
     } else if was_copy {
         // We were in copy mode but new pane is not — switch to passthrough.
         app.mode = Mode::Passthrough;
+    }
+}
+
+/// Id of the pane that is active right now, if there is one.
+pub fn active_pane_id(app: &AppState) -> Option<usize> {
+    let win = app.windows.get(app.active_idx)?;
+    crate::tree::get_active_pane_id(&win.root, &win.active_path)
+}
+
+/// Copy mode belongs to the pane it was entered in, exactly as it does in
+/// tmux, where a mode is a property of one `window_pane` (`window.c`
+/// `window_pane_create` starts every pane with an empty mode stack).  psmux
+/// keeps the live copy cursor and selection in `AppState`, so those globals
+/// are really "the mode of whichever pane is active", and `Pane::copy_state`
+/// is where each pane's own mode is parked while another pane holds focus.
+///
+/// Focus commands keep the two in step through `switch_with_copy_save`.
+/// Creating a pane or a window and killing a pane also change which pane is
+/// active, and before #607 they did it without telling the copy layer: the
+/// global `Mode::CopyMode` simply stayed put and became the brand new pane's
+/// mode, or the dead pane's mode became the survivor's.
+///
+/// `park_mode_on_active_pane` hands the outgoing pane its own state back;
+/// `retarget_mode_to_active_pane` makes the incoming pane's own state the
+/// live one.  Call the first before the active pane changes and the second
+/// after, passing the pane id captured before the change.
+pub fn park_mode_on_active_pane(app: &mut AppState) {
+    if matches!(app.mode, Mode::CopyMode | Mode::CopySearch { .. }) {
+        save_copy_state_to_pane(app);
+    }
+}
+
+/// Adopt the newly active pane's own mode.  `prev` is the pane id that was
+/// active before the change; when the active pane did not actually move this
+/// is a no-op, so a caller can use it unconditionally without clobbering the
+/// live copy cursor with the parked (older) copy of it.
+pub fn retarget_mode_to_active_pane(app: &mut AppState, prev: Option<usize>) {
+    let now = active_pane_id(app);
+    if now == prev {
+        return;
+    }
+    let has_copy = app.windows.get(app.active_idx)
+        .and_then(|w| active_pane(&w.root, &w.active_path))
+        .map_or(false, |p| p.copy_state.is_some());
+    if has_copy {
+        restore_copy_state_from_pane(app);
+    } else if matches!(app.mode, Mode::CopyMode | Mode::CopySearch { .. }) {
+        // The pane that owned copy mode is no longer the active one, and the
+        // pane that is has never been in copy mode.  Drop the live copy
+        // cursor with the mode so nothing of the old pane's selection is left
+        // pointing into the new pane's grid.
+        app.mode = Mode::Passthrough;
+        app.copy_anchor = None;
+        app.copy_pos = None;
+        app.copy_scroll_offset = 0;
+        app.copy_mouse_down_cell = None;
     }
 }
 
@@ -454,34 +528,23 @@ pub fn yank_selection(app: &mut AppState) -> io::Result<()> {
             match sel_mode {
                 crate::types::SelectionMode::Rect => {
                     let c0 = anchor.1.min(pos.1); let c1 = anchor.1.max(pos.1);
-                    let mut line = String::new();
-                    for c in c0..=c1 {
-                        if let Some(cell) = parser.screen().cell(r, c) { line.push_str(&cell.contents().to_string()); } else { line.push(' '); }
-                    }
+                    let line = capture_row_text(parser.screen(), r, c0..c1.saturating_add(1));
                     text.push_str(line.trim_end());
                     if !is_last { text.push('\n'); }
                 }
                 crate::types::SelectionMode::Line => {
-                    let mut line = String::new();
-                    for c in 0..cols {
-                        if let Some(cell) = parser.screen().cell(r, c) { line.push_str(&cell.contents().to_string()); } else { line.push(' '); }
-                    }
+                    let line = capture_row_text(parser.screen(), r, 0..cols);
                     text.push_str(line.trim_end());
                     text.push('\n');
                 }
                 crate::types::SelectionMode::Char => {
                     if total_lines == 1 {
                         let c0 = anchor.1.min(pos.1); let c1 = anchor.1.max(pos.1);
-                        for c in c0..=c1 {
-                            if let Some(cell) = parser.screen().cell(r, c) { text.push_str(&cell.contents().to_string()); } else { text.push(' '); }
-                        }
+                        text.push_str(&capture_row_text(parser.screen(), r, c0..c1.saturating_add(1)));
                     } else {
                         let line_start = if is_first { top_col } else { 0 };
                         let line_end   = if is_last  { bot_col } else { cols.saturating_sub(1) };
-                        let mut line = String::new();
-                        for c in line_start..=line_end {
-                            if let Some(cell) = parser.screen().cell(r, c) { line.push_str(&cell.contents().to_string()); } else { line.push(' '); }
-                        }
+                        let line = capture_row_text(parser.screen(), r, line_start..line_end.saturating_add(1));
                         text.push_str(line.trim_end());
                         if !is_last { text.push('\n'); }
                     }
@@ -568,9 +631,7 @@ pub fn capture_active_pane(app: &mut AppState) -> io::Result<()> {
     let screen = parser.screen();
     let mut text = String::new();
     for r in 0..p.last_rows {
-        let mut row = String::new();
-        for c in 0..p.last_cols { if let Some(cell) = screen.cell(r, c) { row.push_str(&cell.contents().to_string()); } else { row.push(' '); } }
-        text.push_str(row.trim_end());
+        text.push_str(capture_row_text(screen, r, 0..p.last_cols).trim_end());
         text.push('\n');
     }
     app.paste_buffers.insert(0, text);
@@ -596,16 +657,54 @@ fn push_capture_cell(row: &mut String, cell: Option<&vt100::Cell>) {
     }
 }
 
-pub fn capture_active_pane_text(app: &mut AppState) -> io::Result<Option<String>> {
-    let win = &mut app.windows[app.active_idx];
-    let p = match active_pane_mut(&mut win.root, &win.active_path) { Some(p) => p, None => return Ok(None) };
+/// Serialize grid columns `cols` of `row` with `push_capture_cell` semantics.
+///
+/// Every path that turns grid cells back into user-visible text routes through
+/// here so the blank-cell backfill and wide-glyph handling of issue #443 stay
+/// consistent across `capture-pane` and the copy-mode yanks. Callers that only
+/// need a trimmed line should `trim_end()` the result themselves, since the
+/// range variants of `capture-pane` deliberately keep their padding.
+fn capture_row_text(screen: &vt100::Screen, row: u16, cols: std::ops::Range<u16>) -> String {
+    let mut out = String::with_capacity(cols.len());
+    for c in cols {
+        push_capture_cell(&mut out, screen.cell(row, c));
+    }
+    out
+}
+
+/// Resolve the (window index, tree path) a capture should read.
+///
+/// An explicit `-t %N` pane id wins and is searched across every window
+/// (same pane-by-id lookup as kill-pane); a missing or unresolvable id
+/// falls back to the active pane of the active window, keeping the
+/// pre-targeting behavior and error shape.
+fn capture_target(app: &AppState, pane_id: Option<usize>) -> (usize, Vec<usize>) {
+    if let Some(pid) = pane_id {
+        if let Some((wi, path)) = app.windows.iter().enumerate().find_map(|(wi, win)| {
+            crate::tree::find_path_by_id(&win.root, pid).map(|path| (wi, path))
+        }) {
+            return (wi, path);
+        }
+    }
+    (app.active_idx, app.windows[app.active_idx].active_path.clone())
+}
+
+pub fn capture_active_pane_text(app: &mut AppState, pane_id: Option<usize>, preserve_trailing: bool) -> io::Result<Option<String>> {
+    let (win_idx, path) = capture_target(app, pane_id);
+    let win = &mut app.windows[win_idx];
+    let p = match active_pane_mut(&mut win.root, &path) { Some(p) => p, None => return Ok(None) };
     let parser = match p.term.lock() { Ok(g) => g, Err(_) => return Ok(None) };
     let screen = parser.screen();
     let mut text = String::new();
     for r in 0..p.last_rows {
-        let mut row = String::new();
-        for c in 0..p.last_cols { push_capture_cell(&mut row, screen.cell(r, c)); }
-        text.push_str(row.trim_end());
+        let row = capture_row_text(screen, r, 0..p.last_cols);
+        // -N (preserve_trailing) keeps the full row width, trailing spaces
+        // included; without it, trim like tmux does by default.
+        if preserve_trailing {
+            text.push_str(&row);
+        } else {
+            text.push_str(row.trim_end());
+        }
         text.push('\n');
     }
     // Trim trailing all-empty lines so iTerm2 doesn't advance its cursor
@@ -620,46 +719,162 @@ pub fn save_latest_buffer(app: &mut AppState, file: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Search the active pane's screen content for a query string.
-/// Populates `app.copy_search_matches` with (row, col_start, col_end) tuples.
-/// If forward is true, sorts matches top-to-bottom; otherwise bottom-to-top.
+/// Geometry of the active pane's whole grid, as copy mode search needs it.
+/// `history` is the number of lines currently held in the scrollback buffer,
+/// `rows`/`cols` the size of the visible screen and `scrollback` the current
+/// scroll offset. An absolute line index `abs` runs 0..history+rows and maps
+/// to the visible row `abs - (history - scrollback)` whenever that is on
+/// screen. This mirrors tmux's `gd->hsize` / `gd->sy` / `data->oy` triple.
+struct GridGeometry {
+    history: usize,
+    rows: u16,
+    cols: u16,
+    scrollback: usize,
+}
+
+fn grid_geometry(app: &mut AppState) -> Option<GridGeometry> {
+    let win = app.windows.get_mut(app.active_idx)?;
+    let p = active_pane_mut(&mut win.root, &win.active_path)?;
+    let parser = p.term.lock().ok()?;
+    let screen = parser.screen();
+    Some(GridGeometry {
+        history: screen.scrollback_filled(),
+        rows: p.last_rows,
+        cols: p.last_cols,
+        scrollback: screen.scrollback(),
+    })
+}
+
+/// Read every line of the pane, scrollback first and then the visible screen,
+/// as one vector indexed by absolute line number.
+///
+/// The vt100 screen only ever exposes the rows currently framed by the scroll
+/// offset, so the whole buffer is walked one screenful at a time by moving the
+/// offset and restoring it afterwards. `Screen::rows` walks its iterator once
+/// per screenful, which keeps this linear in the size of the buffer.
+fn read_all_lines(app: &mut AppState) -> Option<(Vec<String>, GridGeometry)> {
+    let geom = grid_geometry(app)?;
+    let total = geom.history + geom.rows as usize;
+    let win = app.windows.get_mut(app.active_idx)?;
+    let p = active_pane_mut(&mut win.root, &win.active_path)?;
+    let mut parser = p.term.lock().ok()?;
+    let mut lines: Vec<String> = vec![String::new(); total];
+    let step = geom.rows.max(1) as usize;
+    let mut sb = geom.history;
+    loop {
+        parser.screen_mut().set_scrollback(sb);
+        let actual = parser.screen().scrollback();
+        // top absolute line currently framed by the viewport
+        let top = geom.history - actual;
+        for (r, text) in parser.screen().rows(0, geom.cols).enumerate() {
+            let abs = top + r;
+            if abs < total { lines[abs] = text; }
+        }
+        if actual == 0 { break; }
+        sb = actual.saturating_sub(step);
+    }
+    parser.screen_mut().set_scrollback(geom.scrollback);
+    Some((lines, geom))
+}
+
+/// Bring absolute line `abs` into view and park the copy cursor on it.
+///
+/// Ported from tmux `window_copy_scroll_to` (window-copy.c): a line already on
+/// screen never moves the viewport, otherwise the match is placed a quarter of
+/// a screen up from the bottom.
+pub fn scroll_to_abs_line(app: &mut AppState, abs: usize, col: u16) {
+    let geom = match grid_geometry(app) { Some(g) => g, None => return };
+    let rows = geom.rows.max(1) as usize;
+    let hist = geom.history;
+    let top = hist - geom.scrollback.min(hist);
+
+    let (new_scrollback, cy) = if abs >= top && abs < top + rows {
+        // Already visible: leave the viewport alone.
+        (geom.scrollback, abs - top)
+    } else {
+        let gap = rows / 4;
+        let offset = if abs < rows {
+            0
+        } else if abs + gap > hist + rows {
+            hist
+        } else {
+            (abs + gap).saturating_sub(rows)
+        };
+        (hist - offset.min(hist), abs.saturating_sub(offset))
+    };
+
+    let win = match app.windows.get_mut(app.active_idx) { Some(w) => w, None => return };
+    let p = match active_pane_mut(&mut win.root, &win.active_path) { Some(p) => p, None => return };
+    if let Ok(mut parser) = p.term.lock() {
+        parser.screen_mut().set_scrollback(new_scrollback);
+        app.copy_scroll_offset = parser.screen().scrollback();
+    }
+    app.copy_pos = Some((cy.min(rows - 1) as u16, col));
+}
+
+/// The copy cursor as an absolute line index plus a column.
+fn copy_cursor_abs(app: &mut AppState) -> (usize, u16) {
+    let geom = match grid_geometry(app) { Some(g) => g, None => return (0, 0) };
+    let (r, c) = get_copy_pos(app).unwrap_or((0, 0));
+    let top = geom.history - geom.scrollback.min(geom.history);
+    (top + r as usize, c)
+}
+
+/// Search the active pane for a query string across the WHOLE buffer, the
+/// scrollback history included, exactly as tmux `window_copy_search_jump`
+/// walks lines 0..gd->hsize + gd->sy - 1 (window-copy.c).
+///
+/// Populates `app.copy_search_matches` with (absolute_line, col_start,
+/// col_end) tuples ordered along the search direction, starting from the
+/// match nearest to the cursor, so `copy_search_matches[0]` is the hit a user
+/// pressing Enter expects and `n` walks on from there.
 pub fn search_copy_mode(app: &mut AppState, query: &str, forward: bool) {
     app.copy_search_matches.clear();
     app.copy_search_idx = 0;
     if query.is_empty() { return; }
 
-    let win = &mut app.windows[app.active_idx];
-    let p = match active_pane_mut(&mut win.root, &win.active_path) { Some(p) => p, None => return };
-    let parser = match p.term.lock() { Ok(g) => g, Err(_) => return };
-    let screen = parser.screen();
-    let query_lower = query.to_lowercase();
-    let qlen = query_lower.len() as u16;
+    let (cur_abs, cur_col) = copy_cursor_abs(app);
+    let (lines, _geom) = match read_all_lines(app) { Some(v) => v, None => return };
 
-    // Scan all visible rows
-    for r in 0..p.last_rows {
-        // Build the row text
-        let mut row_text = String::with_capacity(p.last_cols as usize);
-        for c in 0..p.last_cols {
-            if let Some(cell) = screen.cell(r, c) {
-                let t = cell.contents();
-                if t.is_empty() { row_text.push(' '); } else { row_text.push_str(t); }
-            } else {
-                row_text.push(' ');
-            }
-        }
-        // Case-insensitive search
-        let row_lower = row_text.to_lowercase();
-        let mut start = 0;
-        while let Some(pos) = row_lower[start..].find(&query_lower) {
-            let col_start = (start + pos) as u16;
-            let col_end = col_start + qlen;
-            app.copy_search_matches.push((r, col_start, col_end));
-            start += pos + 1;
+    let query_lower = query.to_lowercase();
+    let qlen = query_lower.chars().count() as u16;
+
+    // Ascending absolute order first; the direction ordering is applied below.
+    let mut ascending: Vec<(usize, u16, u16)> = Vec::new();
+    for (abs, line) in lines.iter().enumerate() {
+        let lower = line.to_lowercase();
+        let mut start = 0usize;
+        while let Some(pos) = lower[start..].find(&query_lower) {
+            let byte_at = start + pos;
+            let col_start = lower[..byte_at].chars().count() as u16;
+            ascending.push((abs, col_start, col_start + qlen));
+            start = byte_at + 1;
+            if start >= lower.len() { break; }
         }
     }
+    if ascending.is_empty() { return; }
 
-    if !forward {
-        app.copy_search_matches.reverse();
+    // tmux starts the scan from the cursor and only then wraps, so order the
+    // list the same way: nearest hit in the search direction first.
+    if forward {
+        let after = |m: &(usize, u16, u16)| m.0 > cur_abs || (m.0 == cur_abs && m.1 > cur_col);
+        let split = ascending.iter().position(after).unwrap_or(ascending.len());
+        app.copy_search_matches.extend_from_slice(&ascending[split..]);
+        app.copy_search_matches.extend_from_slice(&ascending[..split]);
+    } else {
+        let before = |m: &(usize, u16, u16)| m.0 < cur_abs || (m.0 == cur_abs && m.1 < cur_col);
+        let count = ascending.iter().filter(|m| before(m)).count();
+        let mut descending = ascending;
+        descending.reverse();
+        // `descending` is bottom-to-top; the first `len - count` entries sit at
+        // or after the cursor, so rotate them to the back.
+        let split = descending.len() - count;
+        app.copy_search_matches.extend_from_slice(&descending[split..]);
+        app.copy_search_matches.extend_from_slice(&descending[..split]);
+    }
+
+    if let Some(&(abs, col, _)) = app.copy_search_matches.first() {
+        scroll_to_abs_line(app, abs, col);
     }
 }
 
@@ -674,8 +889,8 @@ pub fn search_next(app: &mut AppState) {
     } else {
         app.copy_search_idx = next;
     }
-    let (r, c, _) = app.copy_search_matches[app.copy_search_idx];
-    app.copy_pos = Some((r, c));
+    let (abs, c, _) = app.copy_search_matches[app.copy_search_idx];
+    scroll_to_abs_line(app, abs, c);
 }
 
 /// Move by WORD (whitespace-delimited) forward — W key
@@ -778,47 +993,135 @@ pub fn move_to_screen_bottom(app: &mut AppState) {
     app.copy_pos = Some((rows.saturating_sub(1), 0));
 }
 
+/// Jump kinds shared by f/F/t/T and their `;` / `,` repeats.
+pub const JUMP_FORWARD: u8 = 0;
+pub const JUMP_BACKWARD: u8 = 1;
+pub const JUMP_TO_FORWARD: u8 = 2;
+pub const JUMP_TO_BACKWARD: u8 = 3;
+
+/// Perform one f/F/t/T search WITHOUT recording it as the last jump.
+/// `jump_again` and `jump_reverse` go through here so repeating a jump never
+/// rewrites the stored direction (tmux keeps `jumptype` fixed across `,`).
+fn apply_jump(app: &mut AppState, kind: u8, ch: char) {
+    let (r, c) = match get_copy_pos(app) { Some(p) => p, None => return };
+    let text = match read_row_text(app, r) { Some((t, _)) => t, None => return };
+    let bytes: Vec<char> = text.chars().collect();
+    match kind {
+        JUMP_FORWARD => {
+            for i in (c as usize + 1)..bytes.len() {
+                if bytes[i] == ch { app.copy_pos = Some((r, i as u16)); return; }
+            }
+        }
+        JUMP_BACKWARD => {
+            for i in (0..(c as usize)).rev() {
+                if bytes[i] == ch { app.copy_pos = Some((r, i as u16)); return; }
+            }
+        }
+        // tmux starts the `t` search two cells along (window_copy_cursor_jump_to
+        // uses cx + 2) so that repeating it with `;` steps past the character
+        // the cursor is already parked in front of instead of stalling.
+        JUMP_TO_FORWARD => {
+            for i in (c as usize + 2)..bytes.len() {
+                if bytes[i] == ch { app.copy_pos = Some((r, (i as u16).saturating_sub(1))); return; }
+            }
+        }
+        JUMP_TO_BACKWARD => {
+            for i in (0..(c as usize).saturating_sub(1)).rev() {
+                if bytes[i] == ch { app.copy_pos = Some((r, (i as u16) + 1)); return; }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Find character forward on current line — f key
 pub fn find_char_forward(app: &mut AppState, ch: char) {
-    let (r, c) = match get_copy_pos(app) { Some(p) => p, None => return };
-    if let Some((text, _)) = read_row_text(app, r) {
-        let bytes: Vec<char> = text.chars().collect();
-        for i in (c as usize + 1)..bytes.len() {
-            if bytes[i] == ch { app.copy_pos = Some((r, i as u16)); return; }
-        }
-    }
+    app.copy_last_jump = Some((JUMP_FORWARD, ch));
+    apply_jump(app, JUMP_FORWARD, ch);
 }
 
 /// Find character backward on current line — F key
 pub fn find_char_backward(app: &mut AppState, ch: char) {
-    let (r, c) = match get_copy_pos(app) { Some(p) => p, None => return };
-    if let Some((text, _)) = read_row_text(app, r) {
-        let bytes: Vec<char> = text.chars().collect();
-        for i in (0..(c as usize)).rev() {
-            if bytes[i] == ch { app.copy_pos = Some((r, i as u16)); return; }
-        }
-    }
+    app.copy_last_jump = Some((JUMP_BACKWARD, ch));
+    apply_jump(app, JUMP_BACKWARD, ch);
 }
 
 /// Find char up to (not including) forward — t key
 pub fn find_char_to_forward(app: &mut AppState, ch: char) {
-    let (r, c) = match get_copy_pos(app) { Some(p) => p, None => return };
-    if let Some((text, _)) = read_row_text(app, r) {
-        let bytes: Vec<char> = text.chars().collect();
-        for i in (c as usize + 1)..bytes.len() {
-            if bytes[i] == ch { app.copy_pos = Some((r, (i as u16).saturating_sub(1))); return; }
-        }
-    }
+    app.copy_last_jump = Some((JUMP_TO_FORWARD, ch));
+    apply_jump(app, JUMP_TO_FORWARD, ch);
 }
 
 /// Find char up to (not including) backward — T key
 pub fn find_char_to_backward(app: &mut AppState, ch: char) {
-    let (r, c) = match get_copy_pos(app) { Some(p) => p, None => return };
-    if let Some((text, _)) = read_row_text(app, r) {
-        let bytes: Vec<char> = text.chars().collect();
-        for i in (0..(c as usize)).rev() {
-            if bytes[i] == ch { app.copy_pos = Some((r, (i as u16) + 1)); return; }
-        }
+    app.copy_last_jump = Some((JUMP_TO_BACKWARD, ch));
+    apply_jump(app, JUMP_TO_BACKWARD, ch);
+}
+
+/// Repeat the last f/F/t/T in the same direction — `;` key.
+pub fn jump_again(app: &mut AppState) {
+    if let Some((kind, ch)) = app.copy_last_jump { apply_jump(app, kind, ch); }
+}
+
+/// Repeat the last f/F/t/T in the opposite direction — `,` key.
+pub fn jump_reverse(app: &mut AppState) {
+    if let Some((kind, ch)) = app.copy_last_jump {
+        let reversed = match kind {
+            JUMP_FORWARD => JUMP_BACKWARD,
+            JUMP_BACKWARD => JUMP_FORWARD,
+            JUMP_TO_FORWARD => JUMP_TO_BACKWARD,
+            JUMP_TO_BACKWARD => JUMP_TO_FORWARD,
+            _ => return,
+        };
+        apply_jump(app, reversed, ch);
+    }
+}
+
+/// Move the view to an absolute scrollback offset, keeping copy_scroll_offset
+/// in step with whatever the parser actually clamped to.
+fn set_scroll_offset(app: &mut AppState, offset: usize) {
+    let win = &mut app.windows[app.active_idx];
+    let p = match active_pane_mut(&mut win.root, &win.active_path) { Some(p) => p, None => return };
+    let mut parser = match p.term.lock() { Ok(g) => g, Err(_) => return };
+    parser.screen_mut().set_scrollback(offset);
+    app.copy_scroll_offset = parser.screen().scrollback();
+}
+
+/// Record the cursor position as the mark — X key (set-mark).
+pub fn set_mark(app: &mut AppState) {
+    if let Some((r, c)) = get_copy_pos(app) {
+        app.copy_mark = Some((app.copy_scroll_offset, r, c));
+    }
+}
+
+/// Swap the cursor with the mark — M-x (jump-to-mark).
+///
+/// tmux's window_copy_jump_to_mark() exchanges the two positions rather than
+/// just moving to the mark, so pressing it twice brings you back to where you
+/// jumped from.
+pub fn jump_to_mark(app: &mut AppState) {
+    let (mark_scroll, mark_row, mark_col) = match app.copy_mark { Some(m) => m, None => return };
+    let here = match get_copy_pos(app) {
+        Some((r, c)) => (app.copy_scroll_offset, r, c),
+        None => return,
+    };
+    set_scroll_offset(app, mark_scroll);
+    app.copy_pos = Some((mark_row, mark_col));
+    app.copy_mark = Some(here);
+}
+
+/// Toggle whether the pane keeps following live output while in copy mode —
+/// r key (refresh-from-pane / refresh-toggle).
+///
+/// psmux anchors the active pane while in copy mode (#494) so the view does
+/// not shift under the cursor. This releases that anchor so the pane tracks
+/// new output, and re-applies it on the next press.
+pub fn toggle_refresh(app: &mut AppState) {
+    app.copy_refresh_live = !app.copy_refresh_live;
+    if app.copy_refresh_live {
+        // Following live output means sitting at the bottom of the history,
+        // which is where that output lands.
+        scroll_to_bottom(app);
     }
 }
 
@@ -830,11 +1133,7 @@ pub fn copy_end_of_line(app: &mut AppState) -> io::Result<()> {
     let parser = match p.term.lock() { Ok(g) => g, Err(_) => return Ok(()) };
     let screen = parser.screen();
     let cols = p.last_cols;
-    let mut text = String::new();
-    for col in c..cols {
-        if let Some(cell) = screen.cell(r, col) { text.push_str(&cell.contents().to_string()); } else { text.push(' '); }
-    }
-    let text = text.trim_end().to_string();
+    let text = capture_row_text(screen, r, c..cols).trim_end().to_string();
     app.paste_buffers.insert(0, text.clone());
     if app.paste_buffers.len() > 10 { app.paste_buffers.pop(); }
     copy_to_system_clipboard(&text);
@@ -851,8 +1150,8 @@ pub fn search_prev(app: &mut AppState) {
     } else {
         app.copy_search_idx -= 1;
     }
-    let (r, c, _) = app.copy_search_matches[app.copy_search_idx];
-    app.copy_pos = Some((r, c));
+    let (abs, c, _) = app.copy_search_matches[app.copy_search_idx];
+    scroll_to_abs_line(app, abs, c);
 }
 
 /// Compute the (start, end) row range for capture-pane given optional -S/-E
@@ -877,9 +1176,10 @@ pub fn compute_capture_range(s: Option<i32>, e: Option<i32>, last_row: u16) -> (
     (start, end)
 }
 
-pub fn capture_active_pane_range(app: &mut AppState, s: Option<i32>, e: Option<i32>) -> io::Result<Option<String>> {
-    let win = &mut app.windows[app.active_idx];
-    let p = match active_pane_mut(&mut win.root, &win.active_path) { Some(p) => p, None => return Ok(None) };
+pub fn capture_active_pane_range(app: &mut AppState, s: Option<i32>, e: Option<i32>, pane_id: Option<usize>, preserve_trailing: bool) -> io::Result<Option<String>> {
+    let (win_idx, path) = capture_target(app, pane_id);
+    let win = &mut app.windows[win_idx];
+    let p = match active_pane_mut(&mut win.root, &path) { Some(p) => p, None => return Ok(None) };
     let mut parser = match p.term.lock() { Ok(g) => g, Err(_) => return Ok(None) };
     let rows = p.last_rows;
     let cols = p.last_cols;
@@ -892,9 +1192,13 @@ pub fn capture_active_pane_range(app: &mut AppState, s: Option<i32>, e: Option<i
         let screen = parser.screen();
         let mut text = String::new();
         for r in start..=end {
-            let mut row = String::new();
-            for c in 0..cols { push_capture_cell(&mut row, screen.cell(r, c)); }
-            text.push_str(row.trim_end());
+            let row = capture_row_text(screen, r, 0..cols);
+            // -N keeps trailing spaces per row; default trims them.
+            if preserve_trailing {
+                text.push_str(&row);
+            } else {
+                text.push_str(row.trim_end());
+            }
             text.push('\n');
         }
         // An explicit range (-S/-E) is honored line for line, matching tmux:
@@ -949,11 +1253,13 @@ pub fn capture_active_pane_range(app: &mut AppState, s: Option<i32>, e: Option<i
 
         for aline in read_start..=read_end {
             let r = (aline + actual_sb) as u16;
-            let mut row = String::new();
-            for c in 0..cols {
-                push_capture_cell(&mut row, parser.screen().cell(r, c));
+            let row = capture_row_text(parser.screen(), r, 0..cols);
+            // -N keeps trailing spaces per row; default trims them.
+            if preserve_trailing {
+                text.push_str(&row);
+            } else {
+                text.push_str(row.trim_end());
             }
-            text.push_str(row.trim_end());
             text.push('\n');
         }
         next_abs = read_end + 1;
@@ -961,21 +1267,27 @@ pub fn capture_active_pane_range(app: &mut AppState, s: Option<i32>, e: Option<i
 
     // Restore original scrollback offset (no side effects on user view)
     parser.screen_mut().set_scrollback(saved_sb);
-    // Trim trailing all-empty lines: prevents iTerm2 from advancing its
-    // cursor past the actual content on initial attach, which would
-    // otherwise place the first prompt arriving via %output at the
-    // bottom of the window instead of the top.
-    while text.ends_with("\n\n") { text.pop(); }
+    // Do NOT trim trailing blank lines here: this function is only reached
+    // for an explicit -S/-E range (see connection.rs dispatch), and per the
+    // sibling fast-path above (no-scrollback branch), an explicit range must
+    // be honored line for line, including trailing blank rows inside the
+    // range (e.g. `-S -5` on a fresh session with no scrollback should
+    // return the full visible screen, not just the non-blank prefix).
+    // The no-range attach path (capture_active_pane_text) has its own
+    // trim for the iTerm2-initial-attach concern; it is never routed here.
     if text == "\n" { text.clear(); }
     Ok(Some(text))
 }
 
-/// Capture the active pane's screen content with ANSI escape sequences preserved.
+/// Capture a pane's screen content with ANSI escape sequences preserved.
 /// This is the `-e` flag for capture-pane.  Supports optional start/end range.
 /// Negative -S values read from scrollback history; i32::MIN means all retained history.
-pub fn capture_active_pane_styled(app: &mut AppState, s: Option<i32>, e: Option<i32>) -> io::Result<Option<String>> {
-    let win = &mut app.windows[app.active_idx];
-    let p = match active_pane_mut(&mut win.root, &win.active_path) { Some(p) => p, None => return Ok(None) };
+/// `pane_id` is an explicit `-t %N` target (None = active pane); `preserve_trailing`
+/// is the `-N` flag (keep trailing spaces per row, styled ones included).
+pub fn capture_active_pane_styled(app: &mut AppState, s: Option<i32>, e: Option<i32>, pane_id: Option<usize>, preserve_trailing: bool) -> io::Result<Option<String>> {
+    let (win_idx, path) = capture_target(app, pane_id);
+    let win = &mut app.windows[win_idx];
+    let p = match active_pane_mut(&mut win.root, &path) { Some(p) => p, None => return Ok(None) };
     let mut parser = match p.term.lock() { Ok(g) => g, Err(_) => return Ok(None) };
     let rows = p.last_rows;
     let cols = p.last_cols;
@@ -988,6 +1300,8 @@ pub fn capture_active_pane_styled(app: &mut AppState, s: Option<i32>, e: Option<
     let mut prev_dim = false;
     let mut prev_italic = false;
     let mut prev_underline = false;
+    let mut prev_ul_style = vt100::UnderlineStyle::None;
+    let mut prev_ulcolor: Option<vt100::Color> = None;
     let mut prev_blink = false;
     let mut prev_inverse = false;
     let mut prev_hidden = false;
@@ -1010,6 +1324,8 @@ pub fn capture_active_pane_styled(app: &mut AppState, s: Option<i32>, e: Option<
                 let dim = cell.dim();
                 let italic = cell.italic();
                 let underline = cell.underline();
+                let ul_style = cell.underline_style();
+                let ulcolor = cell.underline_color();
                 let blink = cell.blink();
                 let inverse = cell.inverse();
                 let hidden = cell.hidden();
@@ -1018,7 +1334,10 @@ pub fn capture_active_pane_styled(app: &mut AppState, s: Option<i32>, e: Option<
                 let style_changed = Some(fg) != prev_fg || Some(bg) != prev_bg
                     || bold != prev_bold || dim != prev_dim
                     || italic != prev_italic
-                    || underline != prev_underline || blink != prev_blink
+                    || underline != prev_underline
+                    || ul_style != prev_ul_style
+                    || Some(ulcolor) != prev_ulcolor
+                    || blink != prev_blink
                     || inverse != prev_inverse || hidden != prev_hidden
                     || strikethrough != prev_strikethrough;
 
@@ -1028,7 +1347,16 @@ pub fn capture_active_pane_styled(app: &mut AppState, s: Option<i32>, e: Option<
                     if bold { params.push("1".to_string()); }
                     if dim { params.push("2".to_string()); }
                     if italic { params.push("3".to_string()); }
-                    if underline { params.push("4".to_string()); }
+                    // tmux re-encodes styled underscores with the SGR 4
+                    // subparameter form (grid.c grid_string_cells_code maps
+                    // GRID_ATTR_UNDERSCORE_2..5 to codes 42..45 and prints
+                    // them as "4:2".."4:5"), so a capture replays byte for
+                    // byte in any terminal that understands undercurl.
+                    match ul_style {
+                        vt100::UnderlineStyle::None => {}
+                        vt100::UnderlineStyle::Single => params.push("4".to_string()),
+                        other => params.push(format!("4:{}", other.sgr_subparam())),
+                    }
                     if blink { params.push("5".to_string()); }
                     if inverse { params.push("7".to_string()); }
                     if hidden { params.push("8".to_string()); }
@@ -1051,12 +1379,19 @@ pub fn capture_active_pane_styled(app: &mut AppState, s: Option<i32>, e: Option<
                         }
                         vt100::Color::Rgb(r, g, b) => { params.push(format!("48;2;{};{};{}", r, g, b)); }
                     }
+                    match ulcolor {
+                        vt100::Color::Default => {}
+                        vt100::Color::Idx(n) => { params.push(format!("58;5;{}", n)); }
+                        vt100::Color::Rgb(r, g, b) => { params.push(format!("58;2;{};{};{}", r, g, b)); }
+                    }
                     prev_fg = Some(fg);
                     prev_bg = Some(bg);
                     prev_bold = bold;
                     prev_dim = dim;
                     prev_italic = italic;
                     prev_underline = underline;
+                    prev_ul_style = ul_style;
+                    prev_ulcolor = Some(ulcolor);
                     prev_blink = blink;
                     prev_inverse = inverse;
                     prev_hidden = hidden;
@@ -1077,8 +1412,15 @@ pub fn capture_active_pane_styled(app: &mut AppState, s: Option<i32>, e: Option<
                 row_chars.push(" ".to_string());
             }
         }
-        let last_non_ws = row_chars.iter().rposition(|s| !s.is_empty() && s.trim() != "");
-        let trim_end = match last_non_ws { Some(pos) => pos + 1, None => 0 };
+        // -N (preserve_trailing): emit the full row width so styled trailing
+        // spaces (e.g. a TUI's background fill painted to end-of-line) keep
+        // their SGR when the capture is replayed. Without -N, trim after the
+        // last non-whitespace cell like tmux does by default.
+        let trim_end = if preserve_trailing {
+            row_chars.len()
+        } else {
+            match row_chars.iter().rposition(|s| !s.is_empty() && s.trim() != "") { Some(pos) => pos + 1, None => 0 }
+        };
         for c in 0..trim_end {
             if let Some(ref sgr) = row_sgr[c] { text.push_str(sgr); }
             text.push_str(&row_chars[c]);
@@ -1091,6 +1433,8 @@ pub fn capture_active_pane_styled(app: &mut AppState, s: Option<i32>, e: Option<
             prev_dim = false;
             prev_italic = false;
             prev_underline = false;
+            prev_ul_style = vt100::UnderlineStyle::None;
+            prev_ulcolor = Some(vt100::Color::Default);
             prev_blink = false;
             prev_inverse = false;
             prev_hidden = false;
@@ -1268,53 +1612,114 @@ mod trim_trailing_empty_styled_lines_tests {
     }
 }
 
-/// Move to next empty line (paragraph boundary) — } key
-pub fn move_next_paragraph(app: &mut AppState) {
-    let (r, _) = match get_copy_pos(app) { Some(p) => p, None => return };
-    let rows = app.windows.get(app.active_idx)
-        .and_then(|w| active_pane(&w.root, &w.active_path))
-        .map(|p| p.last_rows).unwrap_or(24);
-    // Skip current non-blank lines, then find next blank line
-    let mut row = r + 1;
-    // Skip non-blank
-    while row < rows {
-        if let Some((text, _)) = read_row_text(app, row) {
-            if text.trim().is_empty() { break; }
-        } else { break; }
-        row += 1;
+/// Safety net for the paragraph walk. The walk normally terminates because
+/// stepping stops making progress at the top/bottom of the buffer; this only
+/// bounds a pathological history.
+const PARAGRAPH_WALK_LIMIT: usize = 100_000;
+
+/// Is the given visible row blank (whitespace only)?
+fn row_is_blank(app: &mut AppState, row: u16) -> bool {
+    match read_row_text(app, row) {
+        Some((text, _)) => text.trim().is_empty(),
+        None => true,
     }
-    // Skip blank lines to find start of next paragraph
-    while row < rows {
-        if let Some((text, _)) = read_row_text(app, row) {
-            if !text.trim().is_empty() { break; }
-        } else { break; }
-        row += 1;
-    }
-    app.copy_pos = Some((row.min(rows.saturating_sub(1)), 0));
 }
 
-/// Move to previous empty line (paragraph boundary) — { key
-pub fn move_prev_paragraph(app: &mut AppState) {
+/// Identifies the buffer line the copy cursor sits on. Comparing this before
+/// and after a step tells us whether the cursor actually moved, which is how
+/// the paragraph walk detects the top/bottom of the buffer.
+fn copy_walk_key(app: &AppState) -> (usize, u16) {
+    (app.copy_scroll_offset, app.copy_pos.map(|(r, _)| r).unwrap_or(0))
+}
+
+/// Step the copy cursor one line up or down, scrolling the view when the step
+/// crosses the edge of the visible area. Returns false when the cursor could
+/// not move (top or bottom of the buffer).
+fn step_copy_line(app: &mut AppState, down: bool) -> bool {
+    let before = copy_walk_key(app);
+    move_copy_cursor(app, 0, if down { 1 } else { -1 });
+    copy_walk_key(app) != before
+}
+
+/// Move to the blank line that ends the current paragraph — } key.
+///
+/// Mirrors tmux's window_copy_next_paragraph(): skip any blank lines under the
+/// cursor, then walk the paragraph body, landing on the following blank line.
+/// The walk steps through move_copy_cursor so it scrolls into history at the
+/// edge of the viewport instead of stopping there (tmux walks the whole
+/// buffer, not just the visible screen).
+pub fn move_next_paragraph(app: &mut AppState) {
     let (r, _) = match get_copy_pos(app) { Some(p) => p, None => return };
-    if r == 0 { return; }
-    let mut row = r.saturating_sub(1);
-    // Skip non-blank
-    loop {
-        if let Some((text, _)) = read_row_text(app, row) {
-            if text.trim().is_empty() { break; }
-        } else { break; }
-        if row == 0 { app.copy_pos = Some((0, 0)); return; }
-        row -= 1;
+    app.copy_pos = Some((r, 0));
+    let mut row = r;
+    let mut steps = 0usize;
+    // Skip the blank lines the cursor is sitting in.
+    while steps < PARAGRAPH_WALK_LIMIT && row_is_blank(app, row) {
+        if !step_copy_line(app, true) { return; }
+        row = app.copy_pos.map(|(rr, _)| rr).unwrap_or(row);
+        steps += 1;
     }
-    // Skip blank lines
-    loop {
-        if let Some((text, _)) = read_row_text(app, row) {
-            if !text.trim().is_empty() { break; }
-        } else { break; }
-        if row == 0 { app.copy_pos = Some((0, 0)); return; }
-        row -= 1;
+    // Then walk the paragraph body to the blank line that follows it.
+    while steps < PARAGRAPH_WALK_LIMIT && !row_is_blank(app, row) {
+        if !step_copy_line(app, true) { return; }
+        row = app.copy_pos.map(|(rr, _)| rr).unwrap_or(row);
+        steps += 1;
     }
     app.copy_pos = Some((row, 0));
+}
+
+/// Move to the blank line that starts the current paragraph — { key.
+///
+/// Mirrors tmux's window_copy_previous_paragraph(), the upward counterpart of
+/// move_next_paragraph().
+pub fn move_prev_paragraph(app: &mut AppState) {
+    let (r, _) = match get_copy_pos(app) { Some(p) => p, None => return };
+    app.copy_pos = Some((r, 0));
+    let mut row = r;
+    let mut steps = 0usize;
+    while steps < PARAGRAPH_WALK_LIMIT && row_is_blank(app, row) {
+        if !step_copy_line(app, false) { return; }
+        row = app.copy_pos.map(|(rr, _)| rr).unwrap_or(row);
+        steps += 1;
+    }
+    while steps < PARAGRAPH_WALK_LIMIT && !row_is_blank(app, row) {
+        if !step_copy_line(app, false) { return; }
+        row = app.copy_pos.map(|(rr, _)| rr).unwrap_or(row);
+        steps += 1;
+    }
+    app.copy_pos = Some((row, 0));
+}
+
+/// Scroll the line containing the cursor to the middle of the pane — z key.
+///
+/// Mirrors tmux's window_copy_cmd_scroll_middle(): the cursor stays on the
+/// same buffer line and the view moves under it, clamped by how much
+/// scrollback is actually available in that direction.
+pub fn scroll_middle(app: &mut AppState) {
+    let (r, c) = match get_copy_pos(app) { Some(p) => p, None => return };
+    let win = &mut app.windows[app.active_idx];
+    let p = match active_pane_mut(&mut win.root, &win.active_path) { Some(p) => p, None => return };
+    let mut parser = match p.term.lock() { Ok(g) => g, Err(_) => return };
+    let mid = p.last_rows.saturating_sub(1) / 2;
+    let current = parser.screen().scrollback();
+    // The cursor's buffer line is `base - scrollback + row`, so holding that
+    // line fixed while the row becomes `mid` means the scrollback offset has
+    // to change by `mid - row` in the same direction.
+    if r < mid {
+        // Cursor above the middle: pull older lines in above it (scroll up).
+        parser.screen_mut().set_scrollback(current.saturating_add((mid - r) as usize));
+        // set_scrollback clamps at the top of the history, so use what it
+        // actually applied rather than what we asked for.
+        let applied = parser.screen().scrollback().saturating_sub(current) as u16;
+        app.copy_scroll_offset = parser.screen().scrollback();
+        app.copy_pos = Some((r.saturating_add(applied), c));
+    } else if r > mid {
+        // Cursor below the middle: scroll down, bounded by the offset we have.
+        let applied = ((r - mid) as usize).min(current);
+        parser.screen_mut().set_scrollback(current - applied);
+        app.copy_scroll_offset = parser.screen().scrollback();
+        app.copy_pos = Some((r.saturating_sub(applied as u16), c));
+    }
 }
 
 /// Move to matching bracket — % key
@@ -1481,3 +1886,19 @@ pub fn select_a_word_big(app: &mut AppState) {
     }
     app.copy_selection_mode = crate::types::SelectionMode::Char;
 }
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue443_blank_cell_capture.rs"]
+mod tests_issue443_blank_cell_capture;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_capture_pane_fidelity.rs"]
+mod tests_capture_pane_fidelity;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_copy_cancel_stale_state.rs"]
+mod tests_copy_cancel_stale_state;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue612_copy_search_scrollback.rs"]
+mod tests_issue612_copy_search_scrollback;

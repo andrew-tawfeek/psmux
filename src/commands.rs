@@ -10,7 +10,7 @@ use crate::pane::{create_window, split_active, kill_active_pane};
 use crate::copy_mode::{enter_copy_mode, scroll_copy_up, switch_with_copy_save, paste_latest,
     capture_active_pane, save_latest_buffer};
 use crate::session::{send_control_to_port, list_all_sessions_tree};
-use crate::window_ops::toggle_zoom;
+use crate::window_ops::{toggle_zoom, unzoom_if_zoomed};
 
 /// Parse a popup dimension spec: "80" (absolute) or "95%" (percentage of term_dim).
 pub(crate) fn parse_popup_dim_local(spec: &str, term_dim: u16, default: u16) -> u16 {
@@ -322,8 +322,8 @@ fn generate_list_clients(app: &AppState) -> String {
     format!("/dev/pts/0: {}: {} [{}x{}] (utf8)\n",
         app.session_name,
         app.windows[app.active_idx].name,
-        app.last_window_area.width,
-        app.last_window_area.height)
+        app.client_area.width,
+        app.client_area.height)
 }
 
 /// Generate show-hooks output from AppState.
@@ -360,6 +360,7 @@ fn generate_show_options(app: &AppState) -> String {
     output.push_str(&format!("status-right \"{}\"\n", app.status_right));
     output.push_str(&format!("history-limit {}\n", app.history_limit));
     output.push_str(&format!("display-time {}\n", app.display_time_ms));
+    output.push_str(&format!("priority {}\n", app.priority));
     output.push_str(&format!("mode-keys {}\n", app.mode_keys));
     output.push_str(&format!("focus-events {}\n", if app.focus_events { "on" } else { "off" }));
     output.push_str(&format!("renumber-windows {}\n", if app.renumber_windows { "on" } else { "off" }));
@@ -467,7 +468,7 @@ fn generate_list_commands() -> String {
 pub fn build_choose_tree(app: &AppState) -> Vec<crate::session::TreeEntry> {
     let current_windows: Vec<(String, usize, String, bool, usize)> = app.windows.iter().enumerate().map(|(i, w)| {
         let panes = crate::tree::count_panes(&w.root);
-        let size = format!("{}x{}", app.last_window_area.width, app.last_window_area.height);
+        let size = format!("{}x{}", w.area.width, w.area.height);
         (w.name.clone(), panes, size, i == app.active_idx, app.win_display_index(i))
     }).collect();
     list_all_sessions_tree(&app.session_name, &current_windows)
@@ -558,7 +559,8 @@ pub fn parse_command_to_action(cmd: &str) -> Option<Action> {
         "send-keys" | "send" => Some(Action::Command(cmd.to_string())),
         "send-prefix" => Some(Action::Command(cmd.to_string())),
         "set-option" | "set" | "setw" | "set-window-option" => Some(Action::Command(cmd.to_string())),
-        "show-options" | "show" | "show-window-options" | "showw" => Some(Action::Command(cmd.to_string())),
+        "show-options" | "show" | "show-window-options" | "showw"
+        | "show-option" | "show-window-option" => Some(Action::Command(cmd.to_string())),
         "source-file" | "source" => Some(Action::Command(cmd.to_string())),
         "select-layout" | "selectl" => Some(Action::Command(cmd.to_string())),
         "next-layout" | "nextl" => Some(Action::Command("next-layout".to_string())),
@@ -932,7 +934,14 @@ pub fn execute_command_prompt(app: &mut AppState) -> io::Result<()> {
         }
         "split-window" | "splitw" | "split-pane" | "splitp" => {
             let kind = if parts.iter().any(|p| *p == "-h") { LayoutKind::Horizontal } else { LayoutKind::Vertical };
+            let zoom_after_split = parts.iter().any(|p| *p == "-Z");
+            if zoom_after_split {
+                unzoom_if_zoomed(app);
+            }
             split_active(app, kind)?;
+            if zoom_after_split {
+                toggle_zoom(app);
+            }
         }
         "kill-pane" | "killp" => { kill_active_pane(app)?; }
         "capture-pane" | "capturep" => { capture_active_pane(app)?; }
@@ -977,19 +986,55 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
             if let Some(port) = app.control_port {
                 // Forward the full command string to preserve -c, -d, -p etc. flags
                 let _ = send_control_to_port(port, &format!("{}\n", cmd), &app.session_key);
+            } else if parts.iter().any(|p| *p == "-Z") {
+                let kind = if parts.iter().any(|p| *p == "-h") { LayoutKind::Horizontal } else { LayoutKind::Vertical };
+                unzoom_if_zoomed(app);
+                split_active(app, kind)?;
+                toggle_zoom(app);
             }
         }
         "kill-pane" => {
             let _ = kill_active_pane(app);
         }
         "kill-window" | "killw" => {
-            if app.windows.len() > 1 {
-                let removed_pos = app.active_idx;
-                let mut win = app.windows.remove(removed_pos);
-                kill_all_children(&mut win.root);
-                app.on_window_removed(removed_pos);
-                if app.active_idx >= app.windows.len() {
-                    app.active_idx = app.windows.len() - 1;
+            // Resolve an explicit -t here; an unresolvable target is an error,
+            // not a fallback to the active window (tmux: "can't find window").
+            let mut removed_pos = Some(app.active_idx);
+            if let Some(t_pos) = parts.iter().position(|p| *p == "-t") {
+                if let Some(t) = parts.get(t_pos + 1) {
+                    let pt = crate::cli::parse_target(t);
+                    removed_pos = if let Some(w) = pt.window {
+                        if pt.window_is_id {
+                            app.windows.iter().position(|x| x.id == w)
+                        } else {
+                            app.win_pos(w)
+                        }
+                    } else if let Some(ref n) = pt.window_name {
+                        app.windows.iter().position(|x| x.name == *n)
+                    } else {
+                        // Bare session target: the active window, like tmux.
+                        Some(app.active_idx)
+                    };
+                    if removed_pos.is_none() {
+                        app.status_message = Some((
+                            format!("can't find window: {}", t),
+                            std::time::Instant::now(),
+                            None,
+                        ));
+                    }
+                }
+            }
+            if let Some(pos) = removed_pos {
+                if app.windows.len() > 1 && pos < app.windows.len() {
+                    let mut win = app.windows.remove(pos);
+                    kill_all_children(&mut win.root);
+                    app.on_window_removed(pos);
+                    if app.active_idx > pos {
+                        app.active_idx -= 1;
+                    }
+                    if app.active_idx >= app.windows.len() {
+                        app.active_idx = app.windows.len() - 1;
+                    }
                 }
             }
         }
@@ -1120,14 +1165,19 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
         }
         "rename-window" | "renamew" => {
             if let Some(name) = parts.get(1) {
+                // tmux parity (#552): the argument is a format, expanded
+                // against the window being renamed (cmd-rename-window.c uses
+                // format_single_from_target), so `rename-window
+                // '#{s/^XX //:window_name}'` transforms the current name.
+                let name = crate::format::expand_format(name, app);
                 if app.active_idx < app.windows.len() {
                     let win = &mut app.windows[app.active_idx];
-                    win.name = name.to_string();
+                    win.name = name.clone();
                     win.manual_rename = true;
                 }
                 // Forward to server so external queries (display-message, list-windows) see the new name
                 if let Some(port) = app.control_port {
-                    let _ = send_control_to_port(port, &format!("rename-window {}\n", crate::util::quote_arg(name)), &app.session_key);
+                    let _ = send_control_to_port(port, &format!("rename-window {}\n", crate::util::quote_arg(&name)), &app.session_key);
                 }
             }
         }
@@ -1202,19 +1252,29 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
             }
         }
         "display-popup" | "popup" => {
+            // Re-tokenize with a quote-aware parser (#470). The raw `parts` above
+            // come from `split_whitespace()`, which does NOT strip shell quotes.
+            // When this command arrives from a display-menu item, the inner popup
+            // command is still quoted (e.g. `display-popup -E 'lazygit'`), so a
+            // naive split leaves the literal quotes on the command (`'lazygit'`),
+            // which is not a runnable executable. The popup shell then exits
+            // immediately and close-on-exit tears the popup back down before the
+            // user ever sees it. parse_command_line() strips the quotes so the
+            // command matches what the CLI/TCP path (connection.rs) already does.
+            let qparts = parse_command_line(cmd);
             // Parse -w width, -h height, -E close-on-exit, -d start-dir flags
             let mut width_spec = "80".to_string();
             let mut height_spec = "24".to_string();
             let mut start_dir: Option<String> = None;
-            let close_on_exit = parts.iter().any(|p| *p == "-E");
+            let close_on_exit = qparts.iter().any(|p| p == "-E");
             let mut skip_indices = std::collections::HashSet::new();
             skip_indices.insert(0); // skip the command name itself
             let mut i = 1;
-            while i < parts.len() {
-                match parts[i] {
-                    "-w" => { if let Some(v) = parts.get(i + 1) { width_spec = v.to_string(); skip_indices.insert(i); skip_indices.insert(i + 1); i += 1; } }
-                    "-h" => { if let Some(v) = parts.get(i + 1) { height_spec = v.to_string(); skip_indices.insert(i); skip_indices.insert(i + 1); i += 1; } }
-                    "-d" | "-c" => { if let Some(v) = parts.get(i + 1) { start_dir = Some(v.to_string()); skip_indices.insert(i); skip_indices.insert(i + 1); i += 1; } }
+            while i < qparts.len() {
+                match qparts[i].as_str() {
+                    "-w" => { if let Some(v) = qparts.get(i + 1) { width_spec = v.to_string(); skip_indices.insert(i); skip_indices.insert(i + 1); i += 1; } }
+                    "-h" => { if let Some(v) = qparts.get(i + 1) { height_spec = v.to_string(); skip_indices.insert(i); skip_indices.insert(i + 1); i += 1; } }
+                    "-d" | "-c" => { if let Some(v) = qparts.get(i + 1) { start_dir = Some(v.to_string()); skip_indices.insert(i); skip_indices.insert(i + 1); i += 1; } }
                     "-E" | "-K" => { skip_indices.insert(i); }
                     _ => {}
                 }
@@ -1224,13 +1284,13 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
             let (term_w, term_h) = crossterm::terminal::size().unwrap_or((120, 40));
             let width = parse_popup_dim_local(&width_spec, term_w, 80);
             let height = parse_popup_dim_local(&height_spec, term_h, 24);
-            // Collect remaining args as the command
-            let rest: String = parts.iter().enumerate()
+            // Collect remaining args as the command (quotes already stripped)
+            let rest: String = qparts.iter().enumerate()
                 .filter(|(idx, _)| !skip_indices.contains(idx))
-                .map(|(_, a)| *a)
+                .map(|(_, a)| a.as_str())
                 .collect::<Vec<&str>>()
                 .join(" ");
-            
+
             // Spawn popup as a real Pane via the popup module
             let pane_result = if !rest.is_empty() {
                 crate::popup::create_popup_pane(
@@ -1241,9 +1301,10 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
                     app.next_pane_id,
                     "1", // session name not available in local mode
                     &app.environment,
+                    app.host_colors.as_ref(),
                 )
             } else { None };
-            
+
             app.mode = Mode::PopupMode {
                 command: rest,
                 output: String::new(),
@@ -1703,7 +1764,8 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
             if output.is_empty() { output.push_str("(no bindings)\n"); }
             show_output_popup(app, "list-keys", output);
         }
-        "show-options" | "show" | "show-window-options" | "showw" => {
+        "show-options" | "show" | "show-window-options" | "showw"
+        | "show-option" | "show-window-option" => {
             if let Some(port) = app.control_port {
                 let _ = send_control_to_port(port, &format!("{}\n", cmd), &app.session_key);
             } else {
@@ -1816,7 +1878,13 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
                         non_flag[1..].join(" ")
                     };
                     if has_append {
-                        app.hooks.entry(hook_name.to_string()).or_default().push(hook_cmd);
+                        // Dedup identical handlers so a re-sourced config does
+                        // not accumulate duplicate hooks that fire every tick
+                        // (issue #459); mirrors the replace path's #133 guard.
+                        let entry = app.hooks.entry(hook_name.to_string()).or_default();
+                        if !entry.contains(&hook_cmd) {
+                            entry.push(hook_cmd);
+                        }
                     } else {
                         app.hooks.insert(hook_name.to_string(), vec![hook_cmd]);
                     }
@@ -1913,21 +1981,18 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
             if let Some(port) = app.control_port {
                 let _ = send_control_to_port(port, &format!("{}\n", cmd), &app.session_key);
             } else {
-                // Destination: `-t <win>` (accept ':'-prefixed) or bare positional.
-                let target = parts.windows(2).find(|w| w[0] == "-t")
-                    .and_then(|w| w[1].trim_start_matches(':').parse::<usize>().ok())
-                    .or_else(|| parts[1..].iter()
-                        .filter(|a| !a.starts_with('-'))
-                        .find_map(|s| s.trim_start_matches(':').parse::<usize>().ok()));
-                if let Some(t) = target {
-                    if app.window_indices_valid() {
-                        app.move_active_window_to_index(t);
-                    } else if t < app.windows.len() && app.active_idx != t {
-                        let win = app.windows.remove(app.active_idx);
-                        let insert_idx = if t > app.active_idx { t - 1 } else { t };
-                        app.windows.insert(insert_idx.min(app.windows.len()), win);
-                        app.active_idx = insert_idx.min(app.windows.len() - 1);
-                    }
+                // Same shared resolver the server path uses, so the command
+                // prompt and a config `move-window` agree with the CLI on what
+                // `-s`, `+1` and `{last}` mean (issue #602).
+                let src = parts.windows(2).find(|w| w[0] == "-s").map(|w| w[1].to_string());
+                let dst = parts.windows(2).find(|w| w[0] == "-t").map(|w| w[1].to_string())
+                    .or_else(|| parts[1..].iter().find(|a| !a.starts_with('-')).map(|s| s.to_string()));
+                let has = |f: &str| parts[1..].iter().any(|a| *a == f);
+                if let Err(msg) = app.move_window(
+                    src.as_deref(), dst.as_deref(),
+                    has("-d"), has("-r"), has("-a"), has("-b"))
+                {
+                    app.status_message = Some((format!("move-window: {}", msg), std::time::Instant::now(), None));
                 }
             }
         }
@@ -1935,18 +2000,33 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
             if let Some(port) = app.control_port {
                 let _ = send_control_to_port(port, &format!("{}\n", cmd), &app.session_key);
             } else {
-                let src = parts.windows(2).find(|w| w[0] == "-s")
-                    .and_then(|w| w[1].trim_start_matches(':').parse::<usize>().ok());
-                let target = parts.windows(2).find(|w| w[0] == "-t")
-                    .and_then(|w| w[1].trim_start_matches(':').parse::<usize>().ok())
-                    .or_else(|| parts[1..].iter()
-                        .filter(|a| !a.starts_with('-'))
-                        .find_map(|s| s.trim_start_matches(':').parse::<usize>().ok()));
-                if let Some(t) = target {
-                    let spos = match src { Some(d) => app.win_pos(d).unwrap_or(d), None => app.active_idx };
-                    let tpos = app.win_pos(t).unwrap_or(t);
-                    if spos != tpos && spos < app.windows.len() && tpos < app.windows.len() {
+                let src = parts.windows(2).find(|w| w[0] == "-s").map(|w| w[1].to_string());
+                let dst = parts.windows(2).find(|w| w[0] == "-t").map(|w| w[1].to_string())
+                    .or_else(|| parts[1..].iter().find(|a| !a.starts_with('-')).map(|s| s.to_string()));
+                let detach = parts[1..].iter().any(|a| *a == "-d");
+                let resolved = dst.as_deref().ok_or_else(|| "can't find window: ".to_string())
+                    .and_then(|d| {
+                        let spos = match src.as_deref() {
+                            Some(s) => app.resolve_window_spec(s, false)?.pos()
+                                .ok_or_else(|| format!("can't find window: {}", s))?,
+                            None => app.active_idx,
+                        };
+                        let tpos = app.resolve_window_spec(d, false)?.pos()
+                            .ok_or_else(|| format!("can't find window: {}", d))?;
+                        Ok((spos, tpos))
+                    });
+                match resolved {
+                    Ok((spos, tpos)) if spos != tpos => {
                         app.windows.swap(spos, tpos);
+                        // tmux selects the destination index only WITH -d.
+                        if detach && app.active_idx != tpos {
+                            app.last_window_idx = app.active_idx;
+                            app.active_idx = tpos;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(msg) => {
+                        app.status_message = Some((format!("swap-window: {}", msg), std::time::Instant::now(), None));
                     }
                 }
             }
@@ -2169,8 +2249,7 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
             };
 
             // Check if session already exists
-            let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
-            let port_path = format!("{}\\.psmux\\{}.port", home, port_file_base);
+            let port_path = crate::paths::port_file(&port_file_base);
             if std::path::Path::new(&port_path).exists() {
                 if let Ok(port_str) = std::fs::read_to_string(&port_path) {
                     if let Ok(port) = port_str.trim().parse::<u16>() {
@@ -2197,7 +2276,7 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
                 } else {
                     "__warm__".to_string()
                 };
-                let warm_port_path = format!("{}\\.psmux\\{}.port", home, warm_base);
+                let warm_port_path = crate::paths::port_file(&warm_base);
                 if std::path::Path::new(&warm_port_path).exists() {
                     if let Ok(warm_port_str) = std::fs::read_to_string(&warm_port_path) {
                         if let Ok(warm_port) = warm_port_str.trim().parse::<u16>() {
@@ -2208,7 +2287,15 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
                             ).is_ok() {
                                 let warm_key = crate::session::read_session_key(&warm_base).unwrap_or_default();
                                 if !warm_key.is_empty() {
-                                    let claim_cmd = format!("claim-session {}\n", crate::util::quote_arg(&name));
+                                    // In-TUI new-session runs inside psmux, so the
+                                    // resolve reads this server's own environment and
+                                    // config rather than a user shell. Sending it is
+                                    // still right: a session created from the TUI
+                                    // should land on the same class as the psmux the
+                                    // user is sitting in, not on the standby's stale
+                                    // one (#608).
+                                    let claim_prio = crate::platform::claim_priority_arg();
+                                    let claim_cmd = format!("claim-session {} -p {}\n", crate::util::quote_arg(&name), crate::util::quote_arg(&claim_prio));
                                     match crate::session::send_auth_cmd_response(
                                         &warm_addr, &warm_key,
                                         claim_cmd.as_bytes(),
@@ -2264,7 +2351,7 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
                     server_args.push(cmd.clone());
                 }
                 // Pass current terminal dimensions
-                let area = app.last_window_area;
+                let area = app.client_area;
                 if area.width > 1 && area.height > 1 {
                     server_args.push("-x".into());
                     server_args.push(area.width.to_string());
@@ -2368,6 +2455,18 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
                     None,
                 ));
             } else {
+                // Expand #{...} format variables (tmux parity: run-shell's
+                // command is format-expanded before it runs).
+                //
+                // This was missing entirely, and it silently broke every bind of
+                // the shape `run-shell "helper --path '#{pane_current_path}'"`:
+                // the helper received the literal string `#{pane_current_path}`.
+                // Combined with `-b` discarding the spawn result below, such a
+                // bind did nothing at all and reported nothing — no output, no
+                // status message, no log line. Only `-c`/`-d` start-dirs were
+                // being expanded (in server/mod.rs), which is why `popup -d
+                // "#{pane_current_path}"` worked and this did not.
+                let shell_cmd = crate::format::expand_format(&shell_cmd, app);
                 // Expand ~ to home directory + XDG fallback for plugin paths
                 let shell_cmd = crate::util::expand_run_shell_path(&shell_cmd);
                 // Set PSMUX_TARGET_SESSION so child scripts connect to the correct server
@@ -2379,7 +2478,17 @@ fn execute_command_string_single(app: &mut AppState, cmd: &str) -> io::Result<()
                     if !target_session.is_empty() {
                         c.env("PSMUX_TARGET_SESSION", &target_session);
                     }
-                    let _ = c.spawn();
+                    // Report a spawn failure. `-b` means "don't wait for the
+                    // command", not "don't tell me it never started" — the old
+                    // `let _ = c.spawn();` made a broken background bind
+                    // indistinguishable from an unbound key.
+                    if let Err(e) = c.spawn() {
+                        app.status_message = Some((
+                            format!("run-shell: {}: {}", shell_cmd, e),
+                            Instant::now(),
+                            None,
+                        ));
+                    }
                 } else {
                     // No -b: spawn async to avoid blocking the UI thread.
                     // Interactive commands (htop, vim, etc.) would freeze psmux
@@ -2532,6 +2641,10 @@ mod tests_mega_unit_coverage;
 mod tests_flag_parity;
 
 #[cfg(test)]
+#[path = "../tests-rs/test_issue618_set_option_server_scope.rs"]
+mod tests_issue618_set_option_server_scope;
+
+#[cfg(test)]
 #[path = "../tests-rs/test_issue227_remain_on_exit_hooks.rs"]
 mod tests_issue227_remain_on_exit_hooks;
 
@@ -2590,3 +2703,11 @@ mod tests_issue402_parse;
 #[cfg(test)]
 #[path = "../tests-rs/test_issue426_split_pane_alias.rs"]
 mod tests_issue426_split_pane_alias;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue470_menu_popup.rs"]
+mod tests_issue470_menu_popup;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_killwindow_bad_target.rs"]
+mod tests_killwindow_bad_target;

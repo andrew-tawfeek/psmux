@@ -23,8 +23,8 @@ fn copy_leaf(w: u16, h: u16, cy: u16, oy: usize) -> LayoutJson {
     let content: Vec<Vec<CellJson>> = (0..h).map(|_| (0..w).map(|_| cell('X')).collect()).collect();
     LayoutJson::Leaf {
         id: 0, rows: h, cols: w, cursor_row: 0, cursor_col: 0,
-        alternate_screen: false, hide_cursor: true, cursor_shape: 0,
-        active: true, copy_mode: true, scroll_offset: oy,
+        alternate_screen: false, wants_mouse: false, hide_cursor: true, cursor_shape: 0,
+        active: true, copy_mode: true, scroll_offset: oy, view_offset: oy,
         sel_start_row: None, sel_start_col: None, sel_end_row: None, sel_end_col: None,
         sel_mode: None, copy_cursor_row: Some(cy), copy_cursor_col: Some(0),
         content, rows_v2: Vec::new(), title: None,
@@ -49,9 +49,13 @@ fn render_gutters(leaf: &LayoutJson, mode: CopyLnMode, hsize: usize, w: u16, h: 
         let area = Rect::new(0, 0, w, h);
         let active_rect = crate::client::compute_active_rect_json(leaf, area);
         crate::client::render_layout_json(
-            f, leaf, area, false, Color::DarkGray, Color::Green,
+            f, leaf, area, false,
+            ratatui::style::Style::default().fg(Color::DarkGray),
+            ratatui::style::Style::default().fg(Color::Green),
             false, Color::Reset, active_rect, "", false, "off", "", 1,
             crate::border_lines::border_chars("single"), copy_ln,
+            crate::client::WindowContentStyles::default(),
+            crate::pane_border::PaneBorderIndicators::Colour,
         );
     }).unwrap();
     let buf = term.backend().buffer().clone();
@@ -115,9 +119,13 @@ fn off_draws_no_gutter_and_keeps_content() {
         let area = Rect::new(0, 0, 40, h);
         let active_rect = crate::client::compute_active_rect_json(&leaf, area);
         crate::client::render_layout_json(
-            f, &leaf, area, false, Color::DarkGray, Color::Green,
+            f, &leaf, area, false,
+            ratatui::style::Style::default().fg(Color::DarkGray),
+            ratatui::style::Style::default().fg(Color::Green),
             false, Color::Reset, active_rect, "", false, "off", "", 1,
             crate::border_lines::border_chars("single"), None,
+            crate::client::WindowContentStyles::default(),
+            crate::pane_border::PaneBorderIndicators::Colour,
         );
     }).unwrap();
     let buf = term.backend().buffer().clone();
@@ -148,9 +156,13 @@ fn gutter_shifts_content_right() {
             let area = Rect::new(0, 0, 40, h);
             let active_rect = crate::client::compute_active_rect_json(&leaf, area);
             crate::client::render_layout_json(
-                f, &leaf, area, false, Color::DarkGray, Color::Green,
+                f, &leaf, area, false,
+                ratatui::style::Style::default().fg(Color::DarkGray),
+                ratatui::style::Style::default().fg(Color::Green),
                 false, Color::Reset, active_rect, "", false, "off", "", 1,
                 crate::border_lines::border_chars("single"), copy_ln,
+                crate::client::WindowContentStyles::default(),
+                crate::pane_border::PaneBorderIndicators::Colour,
             );
         }).unwrap();
         let buf = term.backend().buffer().clone();

@@ -302,9 +302,49 @@ unsafe impl Send for SessionMutex {}
 impl Drop for SessionMutex {
     fn drop(&mut self) {
         #[link(name = "kernel32")]
-        extern "system" { fn CloseHandle(h: isize) -> i32; }
-        if !self.handle.is_null() { unsafe { CloseHandle(self.handle as isize); } }
+        extern "system" {
+            fn ReleaseMutex(h: *mut std::ffi::c_void) -> i32;
+            fn CloseHandle(h: isize) -> i32;
+        }
+        if !self.handle.is_null() {
+            unsafe {
+                // Give up ownership explicitly before closing. Closing alone frees
+                // the name only when ours is the LAST handle; if any other process
+                // happens to hold one open at that instant (a concurrent probe from
+                // a starting server), the object outlives our close and would stay
+                // owned by a thread that has moved on. Releasing first makes the
+                // handover deterministic, which is what re-keying the guard across
+                // a rename depends on (issue #505). Harmlessly returns 0 when this
+                // thread does not own the mutex.
+                ReleaseMutex(self.handle);
+                CloseHandle(self.handle as isize);
+            }
+        }
     }
+}
+
+/// Name of the machine-wide mutex that guards one server per session base name.
+///
+/// Two parts carry meaning:
+///
+///   - the data-root tag (issue #599). The registry this guard protects is
+///     rooted at `PSMUX_DATA_DIR`, but a kernel object name is machine-wide, so
+///     without the root in the key two isolated registries collide on one
+///     session name: the second root's `new-session -s X` is refused as a
+///     duplicate of a server it cannot see, and the fixed `__warm__` name is
+///     publishable by only the first root on the box. `-L` already reaches this
+///     name through `port_file_base()`; the tag makes psmux's other namespace
+///     mechanism agree.
+///   - `base`, which is `{socket_name}__{session_name}` under `-L` and the bare
+///     session name otherwise.
+///
+/// Backslash is the kernel-object namespace separator and must not appear in the
+/// leaf name; path characters are mapped out. `Local\` scopes the object to this
+/// logon session, matching the per-user scope of the data directory.
+#[cfg(windows)]
+pub fn session_mutex_name(base: &str) -> String {
+    let sanitized: String = base.chars().map(|c| if c == '\\' || c == '/' { '_' } else { c }).collect();
+    format!("Local\\psmux-session-{}-{}", crate::paths::data_root_tag(), sanitized)
 }
 
 /// Acquire the single-server lock for session `name` (P0: kill the duplicate-
@@ -324,10 +364,7 @@ pub fn acquire_session_mutex(name: &str) -> Option<SessionMutex> {
     const WAIT_OBJECT_0: u32 = 0x0000_0000;
     const WAIT_ABANDONED: u32 = 0x0000_0080; // prior owner died holding it -> ours now
     const WAIT_TIMEOUT: u32 = 0x0000_0102;   // another live process owns it
-    // Backslash is the kernel-object namespace separator and must not appear in
-    // the leaf name; map path chars out. `Local\` scopes it to this session.
-    let sanitized: String = name.chars().map(|c| if c == '\\' || c == '/' { '_' } else { c }).collect();
-    let obj = format!("Local\\psmux-session-{sanitized}");
+    let obj = session_mutex_name(name);
     let wide: Vec<u16> = obj.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         let h = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
@@ -385,6 +422,220 @@ pub fn enable_virtual_terminal_processing() {
 #[cfg(not(windows))]
 pub fn enable_virtual_terminal_processing() {
     // No-op on non-Windows platforms
+}
+
+/// Issue #473: query the HOST terminal for its colors (OSC 10/11 fg/bg, the
+/// OSC 4 16-color palette, and the CSI ?996n light/dark scheme) at client
+/// attach time, so the server can answer the same queries when pane
+/// applications (GitHub Copilot CLI, vim, ...) issue them.
+///
+/// Writes the queries plus a DA1 (`CSI c`) sentinel to stdout and drains
+/// console input until the DA1 reply arrives (every terminal answers DA1) or
+/// a 500ms deadline passes.  Runs BEFORE the client's input pump starts, so
+/// the replies cannot be misparsed as keystrokes.  Returns the colors in
+/// `HostColors::to_spec` wire form, or None when stdin is not a console or
+/// the host reported nothing useful.
+///
+/// The `PSMUX_HOST_COLORS` environment variable short-circuits the query and
+/// is also the escape hatch for hosts that misreport.
+pub fn query_host_terminal_colors() -> Option<String> {
+    if let Ok(v) = std::env::var("PSMUX_HOST_COLORS") {
+        let hc = crate::types::HostColors::from_spec(&v);
+        if hc.has_any() || hc.dark.is_some() {
+            return Some(hc.to_spec());
+        }
+    }
+    // Never interrogate psmux itself.  When this client runs inside a psmux
+    // pane or popup, the "host terminal" is psmux, and psmux answers these
+    // queries by injecting the replies as console KEY_EVENT records into the
+    // child's input buffer (server::helpers::answer_color_queries ->
+    // send_vt_response).  That injection is asynchronous: it happens on a later
+    // server tick, routinely after the 500ms drain below has given up, because
+    // psmux never answers the DA1 sentinel that would end the drain early.
+    // Whatever lands late stays queued in the console input buffer, and the
+    // client's normal input pump then reads it as keystrokes and forwards it to
+    // the session it is attached to, typing `ESC]10;rgb:...` garbage into that
+    // pane.  The parent server plants the real terminal's colors in
+    // PSMUX_HOST_COLORS instead (pane::set_host_colors_env), which the
+    // short-circuit above picks up, so nesting keeps the right palette without
+    // ever putting a query on the wire.
+    if crate::util::psmux_drawn_terminal() {
+        return None;
+    }
+    query_host_terminal_colors_impl()
+}
+
+#[cfg(not(windows))]
+fn query_host_terminal_colors_impl() -> Option<String> { None }
+
+#[cfg(windows)]
+fn query_host_terminal_colors_impl() -> Option<String> {
+    use std::io::Write as _;
+
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
+    const ENABLE_LINE_INPUT: u32 = 0x0002;
+    const ENABLE_ECHO_INPUT: u32 = 0x0004;
+    const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
+    const KEY_EVENT: u16 = 0x0001;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct KeyEventRecord {
+        key_down: i32,
+        repeat_count: u16,
+        virtual_key_code: u16,
+        virtual_scan_code: u16,
+        u_char: u16,
+        control_key_state: u32,
+    }
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct InputRecord {
+        event_type: u16,
+        _padding: u16,
+        event: KeyEventRecord,
+        // KEY_EVENT_RECORD is the largest union member; no extra space needed.
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(nStdHandle: u32) -> *mut std::ffi::c_void;
+        fn GetConsoleMode(hConsoleHandle: *mut std::ffi::c_void, lpMode: *mut u32) -> i32;
+        fn SetConsoleMode(hConsoleHandle: *mut std::ffi::c_void, dwMode: u32) -> i32;
+        fn GetNumberOfConsoleInputEvents(hConsoleInput: *mut std::ffi::c_void, lpcNumberOfEvents: *mut u32) -> i32;
+        // Buffer is untyped at the ABI: each module keeps its own view of
+        // INPUT_RECORD, so every extern declaration of this function in the
+        // crate uses *mut c_void (clashing_extern_declarations).
+        fn ReadConsoleInputW(hConsoleInput: *mut std::ffi::c_void, lpBuffer: *mut std::ffi::c_void, nLength: u32, lpNumberOfEventsRead: *mut u32) -> i32;
+    }
+
+    unsafe {
+        let h_in = GetStdHandle(STD_INPUT_HANDLE);
+        if h_in.is_null() || h_in == (-1isize) as *mut std::ffi::c_void {
+            return None;
+        }
+        let mut orig_mode: u32 = 0;
+        if GetConsoleMode(h_in, &mut orig_mode) == 0 {
+            return None; // stdin is not a console (e.g. SSH pipe)
+        }
+        // Raw + VTI: the host's reply bytes must arrive verbatim as KEY_EVENT
+        // u_char records; without VTI conhost tries to translate the OSC
+        // sequences into key encodings and mangles them.
+        let raw_mode = (orig_mode & !(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT))
+            | ENABLE_VIRTUAL_TERMINAL_INPUT;
+        SetConsoleMode(h_in, raw_mode);
+
+        let mut queries = String::from("\x1b]10;?\x1b\\\x1b]11;?\x1b\\");
+        for i in 0..16 {
+            queries.push_str(&format!("\x1b]4;{};?\x1b\\", i));
+        }
+        queries.push_str("\x1b[?996n");
+        queries.push_str("\x1b[c"); // DA1 sentinel: always answered, marks the end
+        {
+            let mut out = std::io::stdout();
+            if out.write_all(queries.as_bytes()).is_err() || out.flush().is_err() {
+                SetConsoleMode(h_in, orig_mode);
+                return None;
+            }
+        }
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let mut buf: Vec<u8> = Vec::with_capacity(1024);
+        let mut records: [InputRecord; 64] = [InputRecord {
+            event_type: 0, _padding: 0,
+            event: KeyEventRecord { key_down: 0, repeat_count: 0, virtual_key_code: 0, virtual_scan_code: 0, u_char: 0, control_key_state: 0 },
+        }; 64];
+        'read: while std::time::Instant::now() < deadline {
+            let mut avail: u32 = 0;
+            if GetNumberOfConsoleInputEvents(h_in, &mut avail) == 0 { break; }
+            if avail == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            }
+            let mut read: u32 = 0;
+            if ReadConsoleInputW(h_in, records.as_mut_ptr() as *mut _, 64, &mut read) == 0 { break; }
+            for rec in records.iter().take(read as usize) {
+                if rec.event_type != KEY_EVENT || rec.event.key_down == 0 { continue; }
+                let wch = rec.event.u_char;
+                if wch == 0 { continue; }
+                if wch < 0x80 {
+                    buf.push(wch as u8);
+                } else if let Some(c) = char::from_u32(wch as u32) {
+                    let mut utf8 = [0u8; 4];
+                    buf.extend_from_slice(c.encode_utf8(&mut utf8).as_bytes());
+                }
+            }
+            // Stop as soon as the DA1 reply (CSI ? ... c) is present.
+            if find_csi_terminated(&buf, b'c') { break 'read; }
+        }
+        SetConsoleMode(h_in, orig_mode);
+
+        let hc = parse_host_color_replies(&buf);
+        if hc.has_any() || hc.dark.is_some() {
+            Some(hc.to_spec())
+        } else {
+            None
+        }
+    }
+}
+
+/// True when `buf` contains a complete `CSI ? ... <final>` sequence with the
+/// given final byte (used to spot the DA1 `\x1b[?...c` sentinel reply).
+#[cfg(windows)]
+fn find_csi_terminated(buf: &[u8], final_byte: u8) -> bool {
+    let mut i = 0;
+    while i + 2 < buf.len() {
+        if buf[i] == 0x1b && buf[i + 1] == b'[' && buf[i + 2] == b'?' {
+            let mut j = i + 3;
+            while j < buf.len() {
+                let b = buf[j];
+                if b.is_ascii_alphabetic() {
+                    if b == final_byte { return true; }
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Parse the host terminal's replies to the color queries issued by
+/// `query_host_terminal_colors`: OSC 10/11/4 color reports (BEL- or
+/// ST-terminated) and the CSI ?997;1n / ?997;2n dark/light report.
+pub fn parse_host_color_replies(buf: &[u8]) -> crate::types::HostColors {
+    let mut hc = crate::types::HostColors::empty();
+    let text = String::from_utf8_lossy(buf);
+    // OSC replies: \x1b]<num>;[<idx>;]<color> terminated by BEL or ESC \
+    let mut rest: &str = &text;
+    while let Some(start) = rest.find("\x1b]") {
+        let body_start = start + 2;
+        let body = &rest[body_start..];
+        let end = body.find('\x07')
+            .into_iter()
+            .chain(body.find("\x1b\\"))
+            .min();
+        let Some(end) = end else { break };
+        let seq = &body[..end];
+        if let Some(payload) = seq.strip_prefix("10;") {
+            if let Some(rgb) = crate::types::parse_x11_color(payload) { hc.fg = Some(rgb); }
+        } else if let Some(payload) = seq.strip_prefix("11;") {
+            if let Some(rgb) = crate::types::parse_x11_color(payload) { hc.bg = Some(rgb); }
+        } else if let Some(p) = seq.strip_prefix("4;") {
+            if let Some((idx, payload)) = p.split_once(';') {
+                if let (Ok(i), Some(rgb)) = (idx.parse::<usize>(), crate::types::parse_x11_color(payload)) {
+                    if i < 16 { hc.palette[i] = Some(rgb); }
+                }
+            }
+        }
+        rest = &body[end..];
+    }
+    if text.contains("\x1b[?997;1n") { hc.dark = Some(true); }
+    else if text.contains("\x1b[?997;2n") { hc.dark = Some(false); }
+    hc
 }
 
 /// Clear `ENABLE_VIRTUAL_TERMINAL_INPUT` (VTI, 0x0200) from the console stdin.
@@ -661,8 +912,7 @@ pub mod mouse_inject {
         }
         if !ENABLED.load(Ordering::Relaxed) { return; }
 
-        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
-        let path = format!("{}/.psmux/mouse_debug.log", home);
+        let path = format!("{}/mouse_debug.log", crate::paths::psmux_dir());
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
             use std::io::Write;
             let _ = writeln!(f, "[platform] {}", msg);
@@ -686,6 +936,10 @@ pub mod mouse_inject {
     /// which sets only ENABLE_WINDOW_INPUT), VT mouse sequences should NOT
     /// be written because the app cannot parse them and they appear as garbage.
     pub fn query_vti_enabled(child_pid: u32) -> Option<bool> {
+        // Hold across the FreeConsole/AttachConsole dance so a concurrent
+        // ConPTY spawn can't stamp freed std handles into a newborn shell
+        // (issue #450).  Same guard in every dance function below.
+        let _console_guard = portable_pty::console_state_lock();
         unsafe {
             let had_console = GetConsoleWindow() != 0;
             FreeConsole();
@@ -739,6 +993,82 @@ pub mod mouse_inject {
         }
     }
 
+    /// Ensure the child process's console input has ENABLE_VIRTUAL_TERMINAL_INPUT
+    /// (0x0200) set.
+    ///
+    /// Root cause of issue #277/#245 scroll-forwarding failure: SGR mouse
+    /// escape sequences written to the ConPTY master pipe (`write_mouse_to_pty`
+    /// in window_ops.rs) are silently swallowed by conhost's input engine and
+    /// NEVER reach the child at all — not even as literal characters — unless
+    /// the child's console already has VTI enabled.  Freshly spawned console
+    /// apps (a plain shell, or a TUI app that hasn't gotten around to calling
+    /// `SetConsoleMode` yet) default to VTI off, so every SGR wheel sequence
+    /// psmux writes is dropped before the child ever sees it.
+    ///
+    /// `send_vt_sequence` (used for the WSL/SSH vt-bridge case, below) already
+    /// force-enables VTI before writing for exactly this reason; this function
+    /// does the same for the native-ConPTY path so `write_mouse_to_pty` callers
+    /// can call it once before injecting.  Idempotent — a no-op if VTI is
+    /// already on.
+    pub fn ensure_vti_enabled(child_pid: u32) -> bool {
+        let _console_guard = portable_pty::console_state_lock();
+        unsafe {
+            let had_console = GetConsoleWindow() != 0;
+            FreeConsole();
+
+            if AttachConsole(child_pid) == 0 {
+                debug_log(&format!("ensure_vti_enabled: AttachConsole({}) FAILED", child_pid));
+                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                return false;
+            }
+
+            let conin: [u16; 7] = [
+                'C' as u16, 'O' as u16, 'N' as u16,
+                'I' as u16, 'N' as u16, '$' as u16, 0,
+            ];
+            let handle = CreateFileW(
+                conin.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null(),
+            );
+
+            if handle == INVALID_HANDLE || handle == 0 {
+                debug_log("ensure_vti_enabled: CreateFileW(CONIN$) FAILED");
+                FreeConsole();
+                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                return false;
+            }
+
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetConsoleMode(hConsoleHandle: *mut c_void, lpMode: *mut u32) -> i32;
+                fn SetConsoleMode(hConsoleHandle: *mut c_void, dwMode: u32) -> i32;
+            }
+            let h = handle as *mut c_void;
+            let mut mode: u32 = 0;
+            let mut ok = GetConsoleMode(h, &mut mode) != 0;
+            if ok {
+                let desired = mode | ENABLE_VIRTUAL_TERMINAL_INPUT;
+                if desired != mode {
+                    ok = SetConsoleMode(h, desired) != 0;
+                    debug_log(&format!("ensure_vti_enabled: pid={} mode 0x{:04X} -> 0x{:04X} ok={}", child_pid, mode, desired, ok));
+                }
+            } else {
+                debug_log("ensure_vti_enabled: GetConsoleMode FAILED");
+            }
+
+            CloseHandle(handle);
+            FreeConsole();
+            if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+
+            ok
+        }
+    }
+
     /// Inject a mouse event into a child process's console input buffer.
     ///
     /// Performs the full cycle: FreeConsole → AttachConsole(pid) → open CONIN$
@@ -770,6 +1100,7 @@ pub mod mouse_inject {
             }
         }
 
+        let _console_guard = portable_pty::console_state_lock();
         unsafe {
             // Check if we currently own a console (app mode yes, server mode no after first call)
             let had_console = reattach && GetConsoleWindow() != 0;
@@ -870,12 +1201,27 @@ pub mod mouse_inject {
     /// child reads input as text (ReadConsole/ReadFile) and expects VT
     /// mouse sequences delivered as KEY_EVENT records (nvim, vim).
     pub fn query_mouse_input_enabled(child_pid: u32) -> Option<bool> {
+        query_console_input_mode(child_pid).map(|mode| (mode & ENABLE_MOUSE_INPUT) != 0)
+    }
+
+    /// The child console's whole input mode word (issue #613).
+    ///
+    /// `query_mouse_input_enabled` only ever needed one bit, but the shape of
+    /// the WHOLE word is what tells a considered change apart from a wholesale
+    /// overwrite.  libuv's `uv_tty_set_mode(UV_TTY_MODE_RAW)` assigns
+    /// `ENABLE_WINDOW_INPUT | ENABLE_VIRTUAL_TERMINAL_INPUT` over the entire
+    /// word rather than clearing individual bits, so a pane whose mode reads
+    /// exactly `0x0208` has been raw-moded by a node process, not narrowed by
+    /// an application that decided it no longer wants the mouse.  See
+    /// `window_ops::console_mode_is_libuv_raw`.
+    pub fn query_console_input_mode(child_pid: u32) -> Option<u32> {
+        let _console_guard = portable_pty::console_state_lock();
         unsafe {
             let had_console = GetConsoleWindow() != 0;
             FreeConsole();
 
             if AttachConsole(child_pid) == 0 {
-                debug_log(&format!("query_mouse_input_enabled: AttachConsole({}) FAILED", child_pid));
+                debug_log(&format!("query_console_input_mode: AttachConsole({}) FAILED", child_pid));
                 if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
                 return None;
             }
@@ -895,7 +1241,7 @@ pub mod mouse_inject {
             );
 
             if handle == INVALID_HANDLE || handle == 0 {
-                debug_log("query_mouse_input_enabled: CreateFileW(CONIN$) FAILED");
+                debug_log("query_console_input_mode: CreateFileW(CONIN$) FAILED");
                 FreeConsole();
                 if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
                 return None;
@@ -913,13 +1259,13 @@ pub mod mouse_inject {
             if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
 
             if ok == 0 {
-                debug_log("query_mouse_input_enabled: GetConsoleMode FAILED");
+                debug_log("query_console_input_mode: GetConsoleMode FAILED");
                 return None;
             }
 
-            let mouse_input = (mode & ENABLE_MOUSE_INPUT) != 0;
-            debug_log(&format!("query_mouse_input_enabled: pid={} mode=0x{:04X} ENABLE_MOUSE_INPUT={}", child_pid, mode, mouse_input));
-            Some(mouse_input)
+            debug_log(&format!("query_console_input_mode: pid={} mode=0x{:04X} ENABLE_MOUSE_INPUT={}",
+                child_pid, mode, (mode & ENABLE_MOUSE_INPUT) != 0));
+            Some(mode)
         }
     }
 
@@ -936,6 +1282,7 @@ pub mod mouse_inject {
     /// ConPTY's input engine may not correctly handle SGR mouse sequences
     /// written to hInput.
     pub fn send_vt_sequence(child_pid: u32, sequence: &[u8]) -> bool {
+        let _console_guard = portable_pty::console_state_lock();
         unsafe {
             let had_console = GetConsoleWindow() != 0;
             FreeConsole();
@@ -977,11 +1324,35 @@ pub mod mouse_inject {
             let h = handle as *mut c_void;
             let mut original_mode: u32 = 0;
             let got_mode = GetConsoleMode(h, &mut original_mode) != 0;
-            if got_mode {
-                let desired = (original_mode | ENABLE_EXTENDED_FLAGS | 0x0200 /*ENABLE_VIRTUAL_TERMINAL_INPUT*/)
-                              & !ENABLE_QUICK_EDIT_MODE;
-                if desired != original_mode {
-                    SetConsoleMode(h, desired);
+            // Issue #604: touch ONLY ENABLE_VIRTUAL_TERMINAL_INPUT, and only
+            // when it is actually missing.
+            //
+            // This used to also set ENABLE_EXTENDED_FLAGS and clear
+            // ENABLE_QUICK_EDIT_MODE, then restore the saved mode after the
+            // write.  Neither bit has anything to do with putting KEY_EVENT
+            // records into an input buffer, and toggling quick edit is not
+            // free: conhost derives "is this client tracking the mouse" from
+            // the console input mode, so every set/restore pair was mirrored
+            // back up the ConPTY into the PANE'S OUTPUT as `ESC[?1003;1006h`
+            // immediately followed by `ESC[?1003;1006l`.  psmux's own vt100
+            // parser applied both, and since DECRST 1003 clears the mouse
+            // protocol (tmux does the same, input.c: `case 1000: case 1001:
+            // case 1002: case 1003: screen_write_mode_clear(sctx,
+            // ALL_MOUSE_MODES)`), the trailing DECRST wiped the mode the
+            // application had really asked for.  nvim running under wsl.exe
+            // enables 1002+1006, so from the very first forwarded mouse event
+            // onward `mouse_protocol_mode()` read None and the bridge gate in
+            // window_ops::inject_mouse_combined suppressed every later click:
+            // clicking in nvim inside WSL stopped moving the cursor (#604).
+            //
+            // Measured on this tree: the pane raw stream (PSMUX_PANE_RAW=1)
+            // showed exactly one `ESC[?1003;1006h ESC[?1003;1006l` pair per
+            // injected event, and the pane's mouse mode went ButtonMotion ->
+            // None across the first one.
+            let mut restore_mode = false;
+            if got_mode && (original_mode & 0x0200 /*ENABLE_VIRTUAL_TERMINAL_INPUT*/) == 0 {
+                if SetConsoleMode(h, original_mode | 0x0200) != 0 {
+                    restore_mode = true;
                 }
             }
 
@@ -1032,8 +1403,10 @@ pub mod mouse_inject {
                 &mut written,
             );
 
-            // Restore original console mode to prevent pollution
-            if got_mode {
+            // Restore original console mode to prevent pollution, but only if
+            // we actually changed it (#604: a redundant SetConsoleMode is a
+            // mouse-registration event as far as conhost is concerned).
+            if restore_mode {
                 SetConsoleMode(h, original_mode);
             }
 
@@ -1057,6 +1430,7 @@ pub mod mouse_inject {
     /// The text is encoded as UTF-16 for proper Unicode support (file paths
     /// may contain non-ASCII characters).
     pub fn send_bracketed_paste(child_pid: u32, text: &str, bracket: bool) -> bool {
+        let _console_guard = portable_pty::console_state_lock();
         unsafe {
             let had_console = GetConsoleWindow() != 0;
             FreeConsole();
@@ -1220,6 +1594,19 @@ pub mod mouse_inject {
         }
     }
 
+    /// Issue #473: deliver a VT response string (e.g. OSC color-query replies)
+    /// into a child's console input buffer via WriteConsoleInputW.
+    ///
+    /// ConPTY consumes complete OSC sequences written to the pseudoconsole
+    /// input pipe before the child can read them, so `pane.writer` cannot
+    /// carry OSC 4/10/11 replies.  Injecting the bytes as KEY_EVENT records
+    /// bypasses ConPTY's VT input filter entirely — the same transport that
+    /// makes bracketed paste work (`send_bracketed_paste`), which this reuses
+    /// without the paste brackets.
+    pub fn send_vt_response(child_pid: u32, text: &str) -> bool {
+        send_bracketed_paste(child_pid, text, false)
+    }
+
     /// Send a CTRL_C_EVENT to all processes on the child's console.
     ///
     /// TUI applications (pstop, btop, etc.) often disable ENABLE_PROCESSED_INPUT
@@ -1262,6 +1649,7 @@ pub mod mouse_inject {
             ) -> i32;
             fn GetConsoleMode(h: *mut c_void, mode: *mut u32) -> i32;
             fn SetConsoleMode(h: *mut c_void, mode: u32) -> i32;
+            fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
         }
 
         // Always log to file for Ctrl+C events (critical signal path).
@@ -1279,6 +1667,148 @@ pub mod mouse_inject {
         let fg_is_shell = crate::platform::process_info::foreground_is_shell(child_pid)
             .unwrap_or(true);
 
+        // Issue #491: a VT bridge (wsl.exe, ssh.exe) reads raw bytes from its
+        // console and forwards 0x03 into the guest as SIGINT itself, so the
+        // console-wide CTRL_C_EVENT broadcast below is redundant for it — and
+        // fatal when the bridge was launched from a Cygwin/MSYS shell (Git
+        // Bash, MSYS2, Cygwin): the shell reacts to the broadcast by
+        // delivering SIGINT to its native foreground child, which the Cygwin
+        // runtime implements as a hard kill of wsl.exe.  Deliver only the raw
+        // 0x03 the call site writes and skip the signal.
+        // When a bridge guard below decides "raw 0x03 only", the byte must
+        // actually ARRIVE as input.  If the pane console is in cooked mode at
+        // that moment (the shell restored PROCESSED_INPUT while waiting on an
+        // external command — measured 0x01F7 during the WSL boot window),
+        // conhost itself converts the delivered ^C into a console-wide
+        // CTRL_C_EVENT and the shell aborts the launch it is waiting on: the
+        // WSL session dies with no psmux broadcast involved (reproduced with
+        // every broadcast suppressed).  Stripping ENABLE_PROCESSED_INPUT
+        // before the call site writes the byte makes conhost hand it over as
+        // an input record instead; the bridge's relay reads it once attached.
+        // No restore: the shell re-arms its own mode at the next prompt, and
+        // the bridge sets its own mode when it takes the console.
+        fn strip_processed_input(child_pid: u32, log: &dyn Fn(&str)) {
+            const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetConsoleMode(h: *mut c_void, mode: *mut u32) -> i32;
+                fn SetConsoleMode(h: *mut c_void, mode: u32) -> i32;
+                fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+            }
+            let _console_guard = portable_pty::console_state_lock();
+            unsafe {
+                let had_console = GetConsoleWindow() != 0;
+                FreeConsole();
+                if AttachConsole(child_pid) == 0 {
+                    if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                    return;
+                }
+                // A plain native app on the console (ping under Git Bash) is
+                // the legitimate recipient of conhost's Ctrl+C conversion —
+                // stripping the flag then silences its interrupt (measured).
+                let mut pids = [0u32; 64];
+                let n = GetConsoleProcessList(pids.as_mut_ptr(), 64) as usize;
+                if n > 0 && crate::platform::process_info::console_has_plain_native_app(&pids[..n.min(64)]) {
+                    log("plain native app on pane console: keep PROCESSED_INPUT so its interrupt still fires");
+                    FreeConsole();
+                    if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                    return;
+                }
+                let conin: [u16; 7] = [
+                    'C' as u16, 'O' as u16, 'N' as u16,
+                    'I' as u16, 'N' as u16, '$' as u16, 0,
+                ];
+                let handle = CreateFileW(
+                    conin.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null(),
+                );
+                if handle != INVALID_HANDLE && handle != 0 {
+                    let mut mode: u32 = 0;
+                    if GetConsoleMode(handle as *mut c_void, &mut mode) != 0
+                        && mode & ENABLE_PROCESSED_INPUT != 0
+                    {
+                        SetConsoleMode(handle as *mut c_void, mode & !ENABLE_PROCESSED_INPUT);
+                        log(&format!("stripped PROCESSED_INPUT (was 0x{:04X}) so the raw 0x03 arrives as input", mode));
+                    }
+                    CloseHandle(handle);
+                }
+                FreeConsole();
+                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+            }
+        }
+
+        if crate::platform::process_info::foreground_is_vt_bridge(child_pid) {
+            log(&format!("vt-bridge foreground under pid={}: deliver raw 0x03 only, skip CTRL_C_EVENT", child_pid));
+            strip_processed_input(child_pid, &log);
+            return false;
+        }
+
+        // Issue #579, third guard: a bridge ANYWHERE in the pane's process
+        // tree.  The leaf walk above resolves one chain by a highest-PID
+        // heuristic, and Windows PIDs are not monotonic: prompt tooling
+        // (oh-my-posh, starship) parks transient children under the pane
+        // shell, so the walk can land on a sibling and classify a shell
+        // while wsl.exe is live in the tree.  Native (non-Cygwin) chains
+        // keep their PPID links intact, so the descendant BFS is reliable
+        // exactly where the leaf heuristic is not.  A bridge in the tree
+        // forwards the raw 0x03 into its guest itself; the broadcast is
+        // redundant for it and fatal to it.
+        if crate::platform::process_info::has_vt_bridge_descendant(child_pid) {
+            log(&format!("vt-bridge descendant under pid={}: deliver raw 0x03 only, skip CTRL_C_EVENT", child_pid));
+            strip_processed_input(child_pid, &log);
+            return false;
+        }
+
+        // Issue #579, boot-window guard (the reproduced kill): while the WSL
+        // VM boots (~1-2s cold), the live wsl.exe processes are parented by
+        // wslservice — NOT children of the pane shell — and not yet attached
+        // to the pane console, so the leaf walk, the descendant BFS, and the
+        // console-membership check below are ALL structurally blind to them.
+        // The pane shell meanwhile has no visible children, so the foreground
+        // resolution falls back to "bare shell prompt" and the broadcast
+        // fires — and the shell reacts to CTRL_C_EVENT by aborting the launch
+        // it is waiting on: the WSL session dies and the prompt returns
+        // (measured: at-inject two live wsl.exe, console = {server, shell}
+        // only, fg_is_shell=true, after = zero).  When the resolution came
+        // from that childless fallback — exactly the attribution-blind state
+        // — treat a bridge that STARTED INSIDE THAT WINDOW as potentially
+        // ours and skip the broadcast.  Cost when it misfires: a legacy
+        // cooked prompt loses the explicit line-cancel signal while some
+        // unrelated WSL runs elsewhere; the raw 0x03 still reaches the pane.
+        //
+        // The age bound is load-bearing, not an optimization.  Unbounded
+        // ("any bridge alive anywhere on the system"), this guard also fired
+        // for a `wsl.exe` the user had left running in an unrelated window
+        // for days: an ordinary idle pane is childless too — a pwsh blocked
+        // in a builtin such as `Start-Sleep` has no child process — so
+        // `foreground_fell_back_to_root` is true for it, and the guard then
+        // stripped ENABLE_PROCESSED_INPUT (measured mode 0x01F7) and
+        // delivered only the raw 0x03, which pwsh ignores mid-cmdlet, while
+        // skipping the CTRL_C_EVENT that would have cancelled it.  Ctrl+C
+        // silently stopped working in every shell pane on any machine with
+        // WSL open.  The blindness this guard compensates for lasts only as
+        // long as the cold boot: once the bridge is a real child on a real
+        // console the descendant BFS and the console-membership check see it,
+        // so bounding by age loses no protection.
+        if crate::platform::process_info::foreground_fell_back_to_root(child_pid) {
+            if let Some((bridge_pid, age)) =
+                crate::platform::process_info::recently_started_vt_bridge(
+                    crate::platform::process_info::BRIDGE_BOOT_WINDOW,
+                )
+            {
+                log(&format!("childless foreground fallback with a just-started system bridge (pid={} bridge={} age={}ms): deliver raw 0x03 only, skip CTRL_C_EVENT", child_pid, bridge_pid, age.as_millis()));
+                strip_processed_input(child_pid, &log);
+                return false;
+            }
+            log(&format!("childless foreground fallback, no bridge started within {}s: CTRL_C_EVENT broadcast allowed (pid={})", crate::platform::process_info::BRIDGE_BOOT_WINDOW.as_secs(), child_pid));
+        }
+
+        let _console_guard = portable_pty::console_state_lock();
         unsafe {
             let had_console = reattach && GetConsoleWindow() != 0;
 
@@ -1289,6 +1819,71 @@ pub mod mouse_inject {
             if AttachConsole(child_pid) == 0 {
                 let err = GetLastError();
                 log(&format!("AttachConsole({}) FAILED err={}", child_pid, err));
+                if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
+                return false;
+            }
+
+            // Issue #579: GenerateConsoleCtrlEvent(_, 0) broadcasts to EVERY
+            // process on this console, while the foreground_is_vt_bridge guard
+            // above classified only the deepest leaf of one child chain.  A VT
+            // bridge the leaf walk missed — a backgrounded `wsl.exe &` job, an
+            // interop child below wsl.exe, or a mis-resolved sibling (Windows
+            // PIDs are not monotonic, so the highest-PID-child heuristic can
+            // descend the wrong subtree) — still dies to the broadcast: either
+            // directly (bridge on this console) or through a Cygwin/MSYS shell
+            // on this console whose runtime hard-kills its native descendants
+            // on CTRL_C_EVENT, even background ones parked on hidden consoles.
+            // Now that we are attached, classify the console's REAL membership
+            // and skip the signal when the broadcast would hit a bridge.  The
+            // raw 0x03 the call site writes still reaches the foreground app,
+            // which is all tmux ever delivers.
+            let mut console_pids = vec![0u32; 64];
+            let mut n = GetConsoleProcessList(console_pids.as_mut_ptr(), console_pids.len() as u32);
+            if n as usize > console_pids.len() {
+                console_pids.resize(n as usize, 0);
+                n = GetConsoleProcessList(console_pids.as_mut_ptr(), console_pids.len() as u32);
+            }
+            {
+                let members: Vec<String> = console_pids[..(n as usize).min(console_pids.len())].iter()
+                    .map(|p| crate::platform::process_info::classify_console_member(*p))
+                    .collect();
+                log(&format!("console process list n={} members=[{}]", n, members.join(" | ")));
+            }
+            if n > 0 && crate::platform::process_info::console_broadcast_hits_bridge(&console_pids[..(n as usize).min(console_pids.len())]) {
+                log(&format!("vt bridge on pane console (pid={}): deliver raw 0x03 only, skip CTRL_C_EVENT broadcast", child_pid));
+                // Same cooked-mode hazard as the earlier skip paths: make sure
+                // the raw 0x03 arrives as input, not as a conhost-side signal
+                // — UNLESS a plain native app (ping under Git Bash) is on the
+                // console, in which case conhost's conversion IS its interrupt
+                // and must stay armed (measured regression).
+                if crate::platform::process_info::console_has_plain_native_app(&console_pids[..(n as usize).min(console_pids.len())]) {
+                    log("plain native app on pane console: keep PROCESSED_INPUT so its interrupt still fires");
+                } else {
+                    let conin: [u16; 7] = [
+                        'C' as u16, 'O' as u16, 'N' as u16,
+                        'I' as u16, 'N' as u16, '$' as u16, 0,
+                    ];
+                    let h = CreateFileW(
+                        conin.as_ptr(),
+                        GENERIC_READ | GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        std::ptr::null(),
+                        OPEN_EXISTING,
+                        0,
+                        std::ptr::null(),
+                    );
+                    if h != INVALID_HANDLE && h != 0 {
+                        let mut mode: u32 = 0;
+                        if GetConsoleMode(h as *mut c_void, &mut mode) != 0
+                            && mode & ENABLE_PROCESSED_INPUT != 0
+                        {
+                            SetConsoleMode(h as *mut c_void, mode & !ENABLE_PROCESSED_INPUT);
+                            log(&format!("stripped PROCESSED_INPUT (was 0x{:04X}) so the raw 0x03 arrives as input", mode));
+                        }
+                        CloseHandle(h);
+                    }
+                }
+                FreeConsole();
                 if had_console { AttachConsole(ATTACH_PARENT_PROCESS); }
                 return false;
             }
@@ -1458,6 +2053,7 @@ pub mod mouse_inject {
             }
         }
 
+        let _console_guard = portable_pty::console_state_lock();
         unsafe {
             let had_console = reattach && GetConsoleWindow() != 0;
 
@@ -1541,6 +2137,7 @@ pub mod mouse_inject {
     /// `u_char` = the plain char; for Ctrl+Alt: `u_char` = control character.
     /// Sends both key-down and key-up events for proper event pairing.
     pub fn send_modified_key_event(child_pid: u32, ch: char, ctrl: bool, alt: bool, shift: bool) -> bool {
+        let _console_guard = portable_pty::console_state_lock();
         unsafe {
             let had_console = GetConsoleWindow() != 0;
             FreeConsole();
@@ -1672,6 +2269,7 @@ pub mod mouse_inject {
     /// KEY_EVENT_RECORD with the correct modifier flags, so PSReadLine and
     /// other console-API-based readers see the true Shift/Ctrl/Alt+Enter.
     pub fn send_modified_enter_event(child_pid: u32, ctrl: bool, alt: bool, shift: bool) -> bool {
+        let _console_guard = portable_pty::console_state_lock();
         unsafe {
             let had_console = GetConsoleWindow() != 0;
             FreeConsole();
@@ -1799,14 +2397,25 @@ pub mod mouse_inject {
 
 #[cfg(not(windows))]
 pub mod mouse_inject {
+    // Win32 MOUSE_EVENT flag values (winuser.h). The stubs below ignore them,
+    // but callers reference the constants directly so they must exist on
+    // every platform.
+    pub const FROM_LEFT_1ST_BUTTON_PRESSED: u32 = 0x0001;
+    pub const RIGHTMOST_BUTTON_PRESSED: u32 = 0x0002;
+    pub const FROM_LEFT_2ND_BUTTON_PRESSED: u32 = 0x0004;
+    pub const MOUSE_MOVED: u32 = 0x0001;
+    pub const MOUSE_WHEELED: u32 = 0x0004;
     pub fn get_child_pid(_child: &dyn portable_pty::Child) -> Option<u32> { None }
     pub fn send_mouse_event(_pid: u32, _col: i16, _row: i16, _btn: u32, _flags: u32, _reattach: bool) -> bool { false }
     pub fn send_vt_sequence(_pid: u32, _sequence: &[u8]) -> bool { false }
     pub fn query_vti_enabled(_pid: u32) -> Option<bool> { None }
+    pub fn ensure_vti_enabled(_pid: u32) -> bool { false }
     pub fn send_ctrl_c_event(_pid: u32, _reattach: bool) -> bool { false }
     pub fn send_ctrl_break_event(_pid: u32, _reattach: bool) -> bool { false }
     pub fn query_mouse_input_enabled(_pid: u32) -> Option<bool> { None }
+    pub fn query_console_input_mode(_pid: u32) -> Option<u32> { None }
     pub fn send_bracketed_paste(_pid: u32, _text: &str, _bracket: bool) -> bool { false }
+    pub fn send_vt_response(_pid: u32, _text: &str) -> bool { false }
     pub fn send_modified_key_event(_pid: u32, _ch: char, _ctrl: bool, _alt: bool, _shift: bool) -> bool { false }
     pub fn send_alt_key_event(_pid: u32, _ch: char) -> bool { false }
     pub fn send_modified_enter_event(_pid: u32, _ctrl: bool, _alt: bool, _shift: bool) -> bool { false }
@@ -1927,14 +2536,26 @@ pub mod process_kill {
             }
             CloseHandle(snap);
 
-            // BFS from root_pid
+            // BFS from root_pid. Every edge is validated against process
+            // creation time before being followed: a stale ParentProcessId
+            // link (the parent PID has been reused by an unrelated process
+            // since the real parent exited) fails `edge_is_genuine` and is
+            // not traversed, which is what keeps this BFS from walking out
+            // of the pane's process tree into the OS process hierarchy.
+            let mut creation_cache: std::collections::HashMap<u32, Option<u64>> =
+                std::collections::HashMap::new();
+            let mut creation_of = |pid: u32| -> Option<u64> {
+                *creation_cache.entry(pid).or_insert_with(|| process_creation_filetime(pid))
+            };
             let mut queue: Vec<u32> = vec![root_pid];
             let mut head = 0;
             while head < queue.len() {
                 let parent = queue[head];
                 head += 1;
                 for &(pid, ppid) in &entries {
-                    if ppid == parent && pid != root_pid && !queue.contains(&pid) {
+                    if ppid == parent && pid != root_pid && !queue.contains(&pid)
+                        && edge_is_genuine(creation_of(parent), creation_of(pid))
+                    {
                         queue.push(pid);
                         descendants.push(pid);
                     }
@@ -1944,30 +2565,125 @@ pub mod process_kill {
         descendants
     }
 
-    /// Force-terminate a single process by PID, but ONLY if its creation time is
-    /// no later than `max_creation_ft` (issue #447 PID-reuse guard).
+    /// Executable base names (no extension, lowercase) that must never be
+    /// force-killed by psmux under any circumstances. Every name on this list
+    /// is a Windows critical-process image: `TerminateProcess`-ing any of
+    /// them triggers bugcheck 0xEF `CRITICAL_PROCESS_DIED` and reboots the
+    /// whole machine, not just the target process.
+    pub(crate) fn is_protected_image(name: &str) -> bool {
+        const PROTECTED: &[&str] = &[
+            "csrss", "smss", "wininit", "winlogon", "services", "lsass",
+            "lsaiso", "svchost", "dwm", "fontdrvhost",
+        ];
+        let lower = name.to_ascii_lowercase();
+        let stripped = lower.strip_suffix(".exe").unwrap_or(&lower);
+        PROTECTED.contains(&stripped)
+    }
+
+    /// A parent→child edge in the Toolhelp32 snapshot is only trustworthy if
+    /// the child was actually created after the parent. Windows reuses PIDs;
+    /// once a real parent process exits, its PID can be handed to an
+    /// unrelated process, and any process that still lists the old (now
+    /// reused) PID as its `ParentProcessId` produces a stale edge that BFS
+    /// would otherwise happily walk into the OS process hierarchy. A real
+    /// child is always created strictly after its parent, so this is a
+    /// necessary (not just heuristic) property of a genuine edge. Either
+    /// creation time being unknown fails safe to "not genuine" so an
+    /// unqueryable process is never traversed into.
+    pub(crate) fn edge_is_genuine(parent_creation: Option<u64>, child_creation: Option<u64>) -> bool {
+        match (parent_creation, child_creation) {
+            (Some(parent), Some(child)) => child >= parent,
+            _ => false,
+        }
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ProcessIdToSessionId(dw_process_id: u32, p_session_id: *mut u32) -> i32;
+    }
+
+    /// Terminal Services session ID that owns `pid`, or `None` if it cannot be
+    /// determined (pid 0, already-exited process, or the API call fails).
+    fn process_session_id(pid: u32) -> Option<u32> {
+        if pid == 0 {
+            return None;
+        }
+        unsafe {
+            let mut session_id: u32 = 0;
+            let ok = ProcessIdToSessionId(pid, &mut session_id);
+            if ok == 0 {
+                return None;
+            }
+            Some(session_id)
+        }
+    }
+
+    /// Fail-safe refuse-to-kill verdict for a PID reached via process-tree
+    /// traversal. Polarity is deliberately "unknown means protected": every
+    /// pane descendant psmux legitimately tears down is a same-user child
+    /// process, and `get_process_name`/`process_session_id` both use
+    /// `PROCESS_QUERY_LIMITED_INFORMATION`, which succeeds for same-user
+    /// processes regardless of elevation — so a genuine pane descendant is
+    /// always queryable and this gate never blocks legitimate teardown. Only
+    /// a misidentified target (recycled PID pointing at a system process, or
+    /// an identity we can't confirm) trips it.
+    pub fn is_protected_system_process(pid: u32) -> bool {
+        if pid == 0 || pid == 4 {
+            return true;
+        }
+        match super::process_info::get_process_name(pid) {
+            None => return true,
+            Some(name) => {
+                if is_protected_image(&name.to_ascii_lowercase()) {
+                    return true;
+                }
+            }
+        }
+        let target_session = process_session_id(pid);
+        let our_session = process_session_id(std::process::id());
+        match (target_session, our_session) {
+            (Some(t), Some(o)) if t == o => false,
+            _ => true,
+        }
+    }
+
+    /// Force-terminate a single process by PID, guarded against PID reuse by
+    /// process creation time (issue #447).
     ///
-    /// The caller captures `max_creation_ft` (via `now_filetime()`) immediately
-    /// BEFORE taking the process snapshot that identified `pid`. Any process
-    /// that was legitimately enumerated in that snapshot must have been created
-    /// at or before the cutoff. If the PID has since been reused by an unrelated
-    /// process, that new process was created AFTER the cutoff, so its creation
-    /// time exceeds `max_creation_ft` and we refuse to terminate it.
+    /// `max_creation_ft` is `Some(cutoff)` for callers that identified `pid` from
+    /// a process snapshot: they capture the cutoff (via `now_filetime()`)
+    /// immediately BEFORE snapshotting, so any legitimately enumerated process
+    /// was created at or before it. A pid since reused by an unrelated process
+    /// was created AFTER the cutoff, so its creation time exceeds it and we refuse
+    /// to kill; a pid we cannot query is skipped too (fail safe).
     ///
-    /// Pass `u64::MAX` to disable the guard (unconditional kill) for callers that
-    /// terminate a process they hold a first-class reference to rather than a
-    /// snapshot-derived PID.
-    fn terminate_pid(pid: u32, max_creation_ft: u64) {
+    /// `None` is for callers that have already settled identity another way — an
+    /// exact creation-time match (kill-server's `confirms_identity`) or a
+    /// first-class child handle — so no snapshot cutoff applies.
+    fn terminate_pid(pid: u32, max_creation_ft: Option<u64>) {
         // PID-reuse guard: verify identity by creation time before killing.
-        if max_creation_ft != u64::MAX {
+        if let Some(cutoff) = max_creation_ft {
             match process_creation_filetime(pid) {
                 // Created after our snapshot cutoff -> PID was reused. Do NOT kill.
-                Some(created) if created > max_creation_ft => return,
+                Some(created) if created > cutoff => return,
                 // Could not confirm identity (gone / foreign context). Skip to
                 // stay on the safe side of the false-kill race.
                 None => return,
                 _ => {}
             }
+        }
+        // Fail-safe protection gate: a stale/recycled parent-child edge in the
+        // Toolhelp32 BFS (see `edge_is_genuine`) can walk traversal out of the
+        // pane's process tree and into the OS process hierarchy (session-0
+        // svchost.exe and friends). Terminating one of those triggers bugcheck
+        // 0xEF CRITICAL_PROCESS_DIED and reboots the machine, so this check
+        // runs on every terminate_pid call regardless of caller.
+        if is_protected_system_process(pid) {
+            if crate::debug_log::session_log_enabled() {
+                crate::debug_log::session_log("process_kill", &format!(
+                    "refused to terminate pid {} (protected system process guard)", pid));
+            }
+            return;
         }
         unsafe {
             let h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_INFORMATION, 0, pid);
@@ -2020,8 +2736,8 @@ pub mod process_kill {
             if ppid == 0 || ppid == 4 { return false; }
             // detach-client -P intentionally targets the caller's own parent
             // shell; there is no snapshot cutoff to verify against, so kill
-            // unconditionally (u64::MAX disables the PID-reuse guard).
-            terminate_pid(ppid, u64::MAX);
+            // unconditionally.
+            terminate_pid(ppid, None);
             true
         } else {
             false
@@ -2058,12 +2774,12 @@ pub mod process_kill {
                 }
                 descs.reverse();
                 for &dpid in &descs {
-                    terminate_pid(dpid, cutoff);
+                    terminate_pid(dpid, Some(cutoff));
                 }
             }
             // Kill the root process last. Its PID also gets the reuse guard,
             // gated on the entry cutoff captured while root was still alive.
-            terminate_pid(root_pid, entry_cutoff);
+            terminate_pid(root_pid, Some(entry_cutoff));
         }
 
         // Fallback: tell portable_pty to kill the direct child process.
@@ -2096,9 +2812,9 @@ pub mod process_kill {
                 let mut descs = collect_descendants_from_table(&entries, *root_pid);
                 descs.reverse();
                 for &dpid in &descs {
-                    terminate_pid(dpid, cutoff);
+                    terminate_pid(dpid, Some(cutoff));
                 }
-                terminate_pid(*root_pid, cutoff);
+                terminate_pid(*root_pid, Some(cutoff));
             }
             let _ = children[i].kill();
         }
@@ -2125,8 +2841,28 @@ pub mod process_kill {
         entries
     }
 
-    /// BFS from root_pid using a pre-built process table.
+    /// BFS from root_pid using a pre-built process table. Same edge-validation
+    /// rule as `collect_descendants`: a parent→child edge is only followed if
+    /// `edge_is_genuine` confirms the child's creation time is not older than
+    /// the parent's, which rejects stale ParentProcessId links from PID reuse.
     fn collect_descendants_from_table(entries: &[(u32, u32)], root_pid: u32) -> Vec<u32> {
+        let mut creation_cache: std::collections::HashMap<u32, Option<u64>> =
+            std::collections::HashMap::new();
+        let mut creation_of = |pid: u32| -> Option<u64> {
+            *creation_cache.entry(pid).or_insert_with(|| process_creation_filetime(pid))
+        };
+        collect_descendants_from_table_with(entries, root_pid, &mut creation_of)
+    }
+
+    /// Core of `collect_descendants_from_table` with the creation-time source
+    /// injected, so tests can model PID reuse and snapshot timing with fully
+    /// synthetic process tables (live-process lookups would return None for
+    /// synthetic PIDs and the edge guard would reject every edge).
+    fn collect_descendants_from_table_with(
+        entries: &[(u32, u32)],
+        root_pid: u32,
+        creation_of: &mut dyn FnMut(u32) -> Option<u64>,
+    ) -> Vec<u32> {
         let mut descendants = Vec::new();
         let mut queue: Vec<u32> = vec![root_pid];
         let mut head = 0;
@@ -2134,7 +2870,9 @@ pub mod process_kill {
             let parent = queue[head];
             head += 1;
             for &(pid, ppid) in entries {
-                if ppid == parent && pid != root_pid && !queue.contains(&pid) {
+                if ppid == parent && pid != root_pid && !queue.contains(&pid)
+                    && edge_is_genuine(creation_of(parent), creation_of(pid))
+                {
                     queue.push(pid);
                     descendants.push(pid);
                 }
@@ -2238,16 +2976,23 @@ pub mod process_kill {
         process_creation_filetime(pid)
     }
 
-    /// Terminate an orphaned server PID, guarded by the #447 PID-reuse check:
-    /// the process is killed only if its creation time is no later than
-    /// `max_creation_ft` (captured before the enumeration that found it).
-    pub fn terminate_server_pid(pid: u32, max_creation_ft: u64) {
+    /// Terminate a psmux server PID, guarded against PID reuse by process
+    /// creation time (issue #447). Pass `Some(cutoff)` (the reaper's path) to
+    /// reject a pid reused by a process created after the snapshot that found it;
+    /// pass `None` when the caller has already matched creation time exactly
+    /// (kill-server's `confirms_identity` against the stored `.pid` value), which
+    /// settles identity and makes the cutoff heuristic redundant.
+    pub fn terminate_server_pid(pid: u32, max_creation_ft: Option<u64>) {
         terminate_pid(pid, max_creation_ft);
     }
 
     #[cfg(test)]
     #[path = "../../../tests-rs/test_issue447_kill_pid_reuse.rs"]
     mod tests_issue447_kill_pid_reuse;
+
+    #[cfg(test)]
+    #[path = "../../../tests-rs/test_bsod_kill_guard.rs"]
+    mod tests_bsod_kill_guard;
 }
 
 #[cfg(not(windows))]
@@ -2268,7 +3013,7 @@ pub mod process_kill {
     pub fn loopback_listener_pids() -> Vec<(u32, u16)> { Vec::new() }
     pub fn now_process_filetime() -> u64 { 0 }
     pub fn process_creation_time(_pid: u32) -> Option<u64> { None }
-    pub fn terminate_server_pid(_pid: u32, _max_creation_ft: u64) {}
+    pub fn terminate_server_pid(_pid: u32, _max_creation_ft: Option<u64>) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -2439,18 +3184,45 @@ pub mod process_info {
         let path = OsString::from_wide(&wchars)
             .to_string_lossy()
             .into_owned();
-        // Remove trailing backslash (tmux convention)
-        Some(path.trim_end_matches('\\').to_string())
+        // Remove trailing backslash (tmux convention) — but keep it for a
+        // drive root: "C:\" trimmed to "C:" is a drive-RELATIVE path on
+        // Windows, not the root (surfaced by #547's drive-root repro).
+        let trimmed = path.trim_end_matches('\\');
+        if trimmed.ends_with(':') {
+            Some(format!("{}\\", trimmed))
+        } else {
+            Some(trimmed.to_string())
+        }
     }
 
     /// Append a line to ~/.psmux/autorename.log (first 100 entries only).
+    ///
+    /// Gated on `PSMUX_AUTORENAME_DEBUG=1`, like every other logger in
+    /// `src/debug_log.rs`. It was previously UNGATED — the only logger in the
+    /// tree that was — so every psmux server ever run wrote up to 100 lines of
+    /// process-tree tracing from this hot path, with an open+append syscall per
+    /// line. On this developer's machine it had accumulated a 703KB file. The
+    /// 100-entry cap is per-process, so the file grows without bound across
+    /// server restarts and the cap gives no protection against that.
     fn autorename_log(msg: &str) {
         use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::OnceLock;
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if !*ENABLED.get_or_init(|| {
+            // Accept "1" or "true", matching debug_log.rs's env_enabled so every
+            // debug gate in the tree behaves the same way.
+            std::env::var("PSMUX_AUTORENAME_DEBUG")
+                .map_or(false, |v| v == "1" || v.eq_ignore_ascii_case("true"))
+        }) {
+            return;
+        }
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let n = COUNT.fetch_add(1, Ordering::Relaxed);
-        if n > 100 { return; }
-        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
-        let path = format!("{}/.psmux/autorename.log", home);
+        // fetch_add returns the PREVIOUS value, so `>= 100` caps at exactly 100
+        // writes (n = 0..=99); `> 100` allowed 101. This cap predates the branch;
+        // aligned with the "first 100 entries" doc while touching the function.
+        if n >= 100 { return; }
+        let path = format!("{}/autorename.log", crate::paths::psmux_dir());
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
             use std::io::Write;
             let _ = writeln!(f, "[{}] {}", chrono::Local::now().format("%H:%M:%S%.3f"), msg);
@@ -2484,6 +3256,100 @@ pub mod process_info {
         // (issue #229).
         autorename_log(&format!("pid={} no_foreground_child", pid));
         None
+    }
+
+    /// Name of the pane's DEEPEST foreground descendant, for
+    /// `#{pane_current_command}`.
+    ///
+    /// tmux answers that format with the program in front of the tty, so a
+    /// pane sitting at `pwsh -> bash -> cat` must report `cat`.
+    /// `get_foreground_process_name` cannot: it looks at the immediate child
+    /// and steps one further only for a known wrapper name, so the real
+    /// Windows shell chain (git bash alone is `bash.exe -> bash.exe`) already
+    /// exhausts its budget and the answer freezes at the shell. Control tools
+    /// that key off this format then mis-detect nesting and never see a command
+    /// finish.
+    ///
+    /// Resolution is on demand, off the shared render-path snapshot, and every
+    /// failure (snapshot unavailable, root has no descendants, the leaf's
+    /// executable path unreadable) degrades quietly so the caller can fall back
+    /// to the pane's own process name.
+    pub fn get_deepest_foreground_process_name(pid: u32) -> Option<String> {
+        let entries = process_table(RENDER_PATH_TTL)?;
+        let (leaf_pid, snapshot_name) = deepest_descendant(&entries, pid)?;
+        // The snapshot name is lowercased and carries `.exe`; the live query
+        // gives the real casing. Fall back to the snapshot when the leaf is
+        // gone or unopenable (an elevated process) rather than reporting the
+        // shell.
+        get_process_name(leaf_pid).or_else(|| {
+            Some(snapshot_name.strip_suffix(".exe").unwrap_or(&snapshot_name).to_string())
+        })
+    }
+
+    /// Follow the highest-PID non-system child at each level from `root_pid`
+    /// down to the deepest descendant, returning `(pid, snapshot_name)`.
+    /// `None` when the root has no descendants at all.
+    ///
+    /// Highest PID is this module's established "most recently created"
+    /// heuristic (Windows exposes no console foreground process group, and
+    /// Toolhelp32 carries no creation time). The iteration guard stops a
+    /// pathological loop from PID reuse inside one snapshot.
+    fn deepest_descendant(
+        entries: &[(u32, u32, String)],
+        root_pid: u32,
+    ) -> Option<(u32, String)> {
+        let mut cur = root_pid;
+        let mut leaf: Option<(u32, String)> = None;
+        for _ in 0..64 {
+            let next = entries.iter()
+                .filter(|(pid, ppid, name)| *ppid == cur && *pid != cur && !is_system_exe(name))
+                .max_by_key(|(pid, _, _)| *pid);
+            match next {
+                Some((pid, _, name)) => {
+                    cur = *pid;
+                    leaf = Some((*pid, name.clone()));
+                }
+                None => break,
+            }
+        }
+        leaf
+    }
+
+    /// Is a VT bridge (`wsl.exe`, `wslhost.exe`, `ssh.exe`, a distro launcher)
+    /// alive anywhere in the pane's process tree?  Issue #615.
+    ///
+    /// When one is, no Win32 process in the pane can answer "where is the
+    /// shell": `wsl.exe` keeps the working directory it was created with for
+    /// its whole life while the real shell moves around inside the distro (or
+    /// on another machine).  `#{pane_current_path}` uses this to decide that a
+    /// directory the shell announced over OSC 7 / OSC 9;9 outranks the PEB
+    /// reading it would otherwise trust.
+    ///
+    /// This is the render-path twin of `has_vt_bridge_descendant`: identical
+    /// walk, but off the shared cached snapshot, because it runs behind every
+    /// status-line repaint that mentions `#{pane_current_path}`.  It is only
+    /// ever reached for a pane that actually announced a directory, so a pane
+    /// without shell integration pays nothing.
+    pub fn tree_has_vt_bridge_cached(root_pid: u32) -> bool {
+        let entries = match process_table(RENDER_PATH_TTL) {
+            Some(t) => t,
+            None => return false,
+        };
+        let mut queue: Vec<u32> = vec![root_pid];
+        let mut head = 0;
+        while head < queue.len() {
+            let parent = queue[head];
+            head += 1;
+            for (pid, ppid, name) in entries.iter() {
+                if *ppid == parent && *pid != root_pid && !queue.contains(pid) {
+                    if is_vt_bridge_exe(name) {
+                        return true;
+                    }
+                    queue.push(*pid);
+                }
+            }
+        }
+        false
     }
 
     /// Get the CWD of the foreground process in the pane.
@@ -2531,77 +3397,168 @@ pub mod process_info {
     /// look one level deeper so the meaningful program is returned instead
     /// of the wrapper.
     fn find_foreground_child_pid(root_pid: u32) -> Option<u32> {
-        unsafe {
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if snap == INVALID_HANDLE || snap == 0 {
+        // Render-path caller: reuse a recent snapshot rather than walking every
+        // process on the machine per repaint. See `process_table`.
+        let entries = match process_table(RENDER_PATH_TTL) {
+            Some(t) => t,
+            None => {
                 autorename_log(&format!("root={} SNAPSHOT FAILED", root_pid));
                 return None;
             }
+        };
 
-            // Collect (pid, ppid, exe_name_lower) for every process.
-            let mut entries: Vec<(u32, u32, String)> = Vec::with_capacity(512);
-            let mut pe: PROCESSENTRY32W = std::mem::zeroed();
-            pe.dw_size = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        autorename_log(&format!("root={} snapshot_entries={}", root_pid, entries.len()));
 
-            if Process32FirstW(snap, &mut pe) != 0 {
-                let name = exe_name_from_entry(&pe);
-                entries.push((pe.th32_process_id, pe.th32_parent_process_id, name));
-                while Process32NextW(snap, &mut pe) != 0 {
-                    let name = exe_name_from_entry(&pe);
-                    entries.push((pe.th32_process_id, pe.th32_parent_process_id, name));
-                }
-            }
-            CloseHandle(snap);
+        // Immediate children of root_pid, skipping system processes.
+        let direct: Vec<(u32, String)> = entries.iter()
+            .filter(|(_, ppid, name)| *ppid == root_pid && !is_system_exe(name))
+            .map(|(pid, _, name)| (*pid, name.clone()))
+            .collect();
 
-            autorename_log(&format!("root={} snapshot_entries={}", root_pid, entries.len()));
+        for (pid, name) in &direct {
+            autorename_log(&format!("  direct_child: pid={} name={}", pid, name));
+        }
 
-            // Immediate children of root_pid, skipping system processes.
-            let direct: Vec<(u32, String)> = entries.iter()
-                .filter(|(_, ppid, name)| *ppid == root_pid && !is_system_exe(name))
+        if direct.is_empty() {
+            autorename_log(&format!("root={} no_direct_children", root_pid));
+            return None;
+        }
+
+        // Pick the immediate child.  When multiple exist, prefer the
+        // largest PID (most recently created).
+        let (mut chosen_pid, chosen_name) = direct.iter()
+            .max_by_key(|(pid, _)| *pid)
+            .map(|(pid, name)| (*pid, name.clone()))
+            .unwrap();
+
+        autorename_log(&format!("root={} immediate_child={} name={}", root_pid, chosen_pid, chosen_name));
+
+        // If the immediate child is a known wrapper (cmd, bash, npx, ...),
+        // look one level deeper for the real program.
+        if is_wrapper_exe(&chosen_name) {
+            let grandchildren: Vec<(u32, String)> = entries.iter()
+                .filter(|(_, ppid, name)| *ppid == chosen_pid && !is_system_exe(name))
                 .map(|(pid, _, name)| (*pid, name.clone()))
                 .collect();
 
-            for (pid, name) in &direct {
-                autorename_log(&format!("  direct_child: pid={} name={}", pid, name));
-            }
-
-            if direct.is_empty() {
-                autorename_log(&format!("root={} no_direct_children", root_pid));
-                return None;
-            }
-
-            // Pick the immediate child.  When multiple exist, prefer the
-            // largest PID (most recently created).
-            let (mut chosen_pid, chosen_name) = direct.iter()
+            if let Some((gc_pid, gc_name)) = grandchildren.iter()
                 .max_by_key(|(pid, _)| *pid)
-                .map(|(pid, name)| (*pid, name.clone()))
-                .unwrap();
+            {
+                autorename_log(&format!(
+                    "root={} wrapper={} skip_to_grandchild={} name={}",
+                    root_pid, chosen_name, gc_pid, gc_name
+                ));
+                chosen_pid = *gc_pid;
+            }
+        }
 
-            autorename_log(&format!("root={} immediate_child={} name={}", root_pid, chosen_pid, chosen_name));
+        autorename_log(&format!("root={} selected={}", root_pid, chosen_pid));
+        Some(chosen_pid)
+    }
 
-            // If the immediate child is a known wrapper (cmd, bash, npx, ...),
-            // look one level deeper for the real program.
-            if is_wrapper_exe(&chosen_name) {
-                let grandchildren: Vec<(u32, String)> = entries.iter()
-                    .filter(|(_, ppid, name)| *ppid == chosen_pid && !is_system_exe(name))
-                    .map(|(pid, _, name)| (*pid, name.clone()))
-                    .collect();
+    /// One `(pid, ppid, lowercased_exe_name)` row per process on the machine.
+    type ProcTable = std::sync::Arc<Vec<(u32, u32, String)>>;
 
-                if let Some((gc_pid, gc_name)) = grandchildren.iter()
-                    .max_by_key(|(pid, _)| *pid)
-                {
-                    autorename_log(&format!(
-                        "root={} wrapper={} skip_to_grandchild={} name={}",
-                        root_pid, chosen_name, gc_pid, gc_name
-                    ));
-                    chosen_pid = *gc_pid;
+    static PROC_TABLE_CACHE: std::sync::LazyLock<
+        std::sync::Mutex<Option<(std::time::Instant, ProcTable)>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+    thread_local! {
+        /// Count of REAL `CreateToolhelp32Snapshot` walks performed by THIS
+        /// thread, as opposed to cache hits. The whole point of this module's
+        /// caching is a number that does not scale with the frame rate, so the
+        /// number is made observable rather than inferred from a timing
+        /// measurement, which would be flaky on a loaded machine.
+        ///
+        /// Per-thread rather than global specifically so the tests are not at
+        /// the mercy of the parallel test suite: several other test modules
+        /// reach this code through `#{pane_current_command}` and friends, and a
+        /// global counter would let their walks inflate another test's delta.
+        pub(crate) static PROC_TABLE_WALKS: std::cell::Cell<u64> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    /// Enumerate every process on the machine, with an optional freshness bound.
+    ///
+    /// `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` walks the whole system —
+    /// ~340 processes on a normal desktop — and three separate functions here
+    /// used to do it independently, with their own identical copy of the
+    /// enumeration loop and no caching between them.
+    ///
+    /// That was fine when the callers were rare (a Ctrl+C, a mouse click) and
+    /// catastrophic once `#{pane_current_command}` and `#{pane_current_path}`
+    /// reached it: both are expanded on the server's per-output render path, so
+    /// a status bar or window title referencing them took TWO full snapshots per
+    /// repaint — i.e. per keystroke, on the same thread that delivers keystrokes
+    /// to ConPTY. `window_ops::scroll_foreground_classify` had already hit this
+    /// and worked around it with its own 2s per-pane cache; the format path had
+    /// no such guard.
+    ///
+    /// `max_age` is per-caller on purpose rather than a single global TTL:
+    /// reusing a snapshot changes what a caller can observe, and the paths that
+    /// route Ctrl+C and mouse events are not places to introduce staleness for a
+    /// performance win they do not need. They pass `Duration::ZERO` and always
+    /// enumerate fresh; only the render-path callers opt into reuse.
+    ///
+    /// Returns `None` only when the snapshot itself fails. Failures are never
+    /// cached.
+    fn process_table(max_age: std::time::Duration) -> Option<ProcTable> {
+        if !max_age.is_zero() {
+            // Recover a poisoned lock rather than skipping the cache. The inner
+            // value is only ever a fully-published entry or None (the critical
+            // sections are a single assignment / a clone), so `into_inner` is
+            // safe, and silently disabling the cache for the rest of the process
+            // after some unrelated panic is the outcome worth avoiding. Matches
+            // the recovery the tests use.
+            let guard = PROC_TABLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, table)) = guard.as_ref() {
+                if at.elapsed() < max_age {
+                    return Some(std::sync::Arc::clone(table));
                 }
             }
-
-            autorename_log(&format!("root={} selected={}", root_pid, chosen_pid));
-            Some(chosen_pid)
         }
+
+        PROC_TABLE_WALKS.with(|c| c.set(c.get() + 1));
+        let entries = unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE || snap == 0 {
+                return None;
+            }
+            let mut entries: Vec<(u32, u32, String)> = Vec::with_capacity(512);
+            let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+            pe.dw_size = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            if Process32FirstW(snap, &mut pe) != 0 {
+                entries.push((pe.th32_process_id, pe.th32_parent_process_id, exe_name_from_entry(&pe)));
+                while Process32NextW(snap, &mut pe) != 0 {
+                    entries.push((pe.th32_process_id, pe.th32_parent_process_id, exe_name_from_entry(&pe)));
+                }
+            }
+            CloseHandle(snap);
+            entries
+        };
+
+        let table: ProcTable = std::sync::Arc::new(entries);
+        // Publish even for a ZERO-max_age caller: it paid for the walk, so a
+        // later render-path caller may as well reuse it. Recover a poisoned lock
+        // here too (see the read site above) so a panic elsewhere cannot leave
+        // the cache permanently unpopulated.
+        {
+            let mut guard = PROC_TABLE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some((std::time::Instant::now(), std::sync::Arc::clone(&table)));
+        }
+        Some(table)
     }
+
+    /// Freshness bound for the render path (`#{pane_current_command}`,
+    /// `#{pane_current_path}`, automatic-rename).
+    ///
+    /// These feed a status bar and a window title, where a fraction of a second
+    /// of lag is invisible, and they are re-expanded on every frame. 250ms caps
+    /// the cost at 4 snapshots/second no matter how fast a pane is drawing,
+    /// while still updating a window title fast enough to look instant.
+    /// automatic-rename separately throttles itself to 1/s per pane, so it is
+    /// unaffected by this bound in practice.
+    const RENDER_PATH_TTL: std::time::Duration = std::time::Duration::from_millis(250);
 
     /// Extract the lowercased executable name from a PROCESSENTRY32W.
     fn exe_name_from_entry(pe: &PROCESSENTRY32W) -> String {
@@ -2654,59 +3611,367 @@ pub mod process_info {
     ///   `None`        — the process snapshot could not be taken; the caller
     ///                   should fall back to its default behavior.
     pub fn foreground_is_shell(root_pid: u32) -> Option<bool> {
+        match foreground_leaf_name(root_pid)? {
+            Some(name) => Some(is_shell_exe(&name) || is_vt_bridge_exe(&name)),
+            // Root not present in the snapshot (rare race): default to shell
+            // so the established interrupt behavior is preserved.
+            None => Some(true),
+        }
+    }
+
+    /// The PID of the pane's deepest foreground leaf (issue #613).
+    ///
+    /// `foreground_is_shell` throws the pid away and keeps only the
+    /// classification.  The wheel authorization latch needs the identity: the
+    /// thing it anchors to is "the process that asked for the mouse", and a
+    /// name cannot be checked for liveness.  Returns `None` when the snapshot
+    /// fails or the root has no foreground leaf distinct from itself, in which
+    /// case the caller falls back to the pane's root child pid.
+    pub fn foreground_leaf_pid(root_pid: u32) -> Option<u32> {
+        let entries = process_table(std::time::Duration::ZERO)?;
+        deepest_descendant(&entries, root_pid).map(|(pid, _)| pid)
+    }
+
+    /// Is `pid` the pane root itself or one of its descendants (issue #613)?
+    ///
+    /// Guards the wheel latch against PID reuse: an owner pid that has died and
+    /// been recycled by an unrelated process elsewhere on the machine is not
+    /// this pane's application, and the latch must not survive on its liveness.
+    pub fn pid_in_pane_tree(root_pid: u32, pid: u32) -> bool {
+        if pid == root_pid {
+            return process_table(std::time::Duration::from_millis(250))
+                .is_some_and(|t| t.iter().any(|(p, _, _)| *p == pid));
+        }
+        let Some(entries) = process_table(std::time::Duration::from_millis(250)) else {
+            return false;
+        };
+        let mut cur = pid;
+        // Same iteration guard as `deepest_descendant`: a snapshot taken across
+        // PID reuse can contain a parent cycle, and this must terminate.
+        for _ in 0..64 {
+            match entries.iter().find(|(p, _, _)| *p == cur) {
+                Some((_, ppid, _)) => {
+                    if *ppid == root_pid {
+                        return true;
+                    }
+                    if *ppid == 0 || *ppid == cur {
+                        return false;
+                    }
+                    cur = *ppid;
+                }
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// True when the pane's deepest foreground process is a VT bridge
+    /// (wsl.exe, ssh.exe, ...).  Used by the Ctrl+C router (issue #491):
+    /// bridges read raw bytes from their console and forward 0x03 into the
+    /// guest as SIGINT themselves, so they must NOT be hit with a
+    /// console-wide CTRL_C_EVENT broadcast.
+    pub fn foreground_is_vt_bridge(root_pid: u32) -> bool {
+        matches!(foreground_leaf_name(root_pid), Some(Some(name)) if is_vt_bridge_exe(&name))
+    }
+
+    /// Snapshot the process table and resolve the deepest foreground leaf
+    /// under `root_pid`.  Outer `None` = snapshot failed; inner `None` =
+    /// root absent from the snapshot (rare race).
+    ///
+    /// Routes through the shared `process_table()` cache like the other walkers
+    /// in this module. Both callers (`foreground_is_shell`,
+    /// `foreground_is_vt_bridge`) run on the Ctrl+C path — real user input, not
+    /// per frame — so this passes `Duration::ZERO` and always enumerates fresh:
+    /// misrouting an interrupt off a stale process tree would be a real bug.
+    fn foreground_leaf_name(root_pid: u32) -> Option<Option<String>> {
+        let entries = process_table(std::time::Duration::ZERO)?;
+
+        // Descend to the deepest foreground leaf, skipping system processes
+        // (see `deepest_descendant`).
+        let leaf_name = deepest_descendant(&entries, root_pid).map(|(_, name)| name);
+
+        // The process whose Ctrl+C behavior matters is the deepest
+        // foreground leaf.  If the root has no children, classify the root
+        // itself — a bare shell prompt resolves to pwsh/cmd (shell), while a
+        // directly-exec'd pane (create_window_raw) resolves to the program
+        // it ran, which may be a live TUI that must NOT be force-signalled.
+        Some(leaf_name.or_else(|| {
+            entries.iter()
+                .find(|(pid, _, _)| *pid == root_pid)
+                .map(|(_, _, name)| name.clone())
+        }))
+    }
+
+    /// True when the pane root has no visible non-system children in the
+    /// process table, i.e. `foreground_leaf_name` would fall back to
+    /// classifying the root itself.  Used by the Ctrl+C router's boot-window
+    /// guard (issue #579): this childless state is exactly when the walk
+    /// cannot attribute a service-parented bridge (a booting wsl.exe) to the
+    /// pane, so a "bare shell prompt" classification is untrustworthy.
+    pub fn foreground_fell_back_to_root(root_pid: u32) -> bool {
+        let entries = match process_table(std::time::Duration::ZERO) {
+            Some(t) => t,
+            None => return false,
+        };
+        !entries.iter().any(|(pid, ppid, name)| {
+            *ppid == root_pid && *pid != root_pid && !is_system_exe(name)
+        })
+    }
+
+    /// True when a VT bridge CLIENT executable (wsl.exe, ssh.exe,
+    /// wslhost.exe, ...) is alive anywhere on the system.  Deliberately
+    /// unscoped: during the WSL boot window the bridge is parented by
+    /// wslservice and attached to no console, so no pane-scoped attribution
+    /// can see it (issue #579).
+    ///
+    /// MUST exclude `wslservice.exe`: it is a Windows service that stays
+    /// resident forever once WSL has run, and `is_vt_bridge_exe`'s `wsl*`
+    /// prefix matches it.  Counting it made this check permanently true on
+    /// any WSL-installed machine, which made the childless-fallback guard
+    /// fire on every bare-prompt Ctrl+C and (with the PROCESSED_INPUT strip)
+    /// broke cancelling an in-process cmdlet like `Start-Sleep`
+    /// (measured: test_issue231's inter-test C-c stopped working).
+    ///
+    /// Excluding the service is NOT sufficient on its own — see
+    /// `recently_started_vt_bridge`.  A real `wsl.exe`/`ssh.exe` the user
+    /// left running in some other window is also alive "anywhere on the
+    /// system", and counting it broke exactly the same `Start-Sleep` cancel
+    /// for every pane on the machine.  The Ctrl+C boot-window guard therefore
+    /// uses the age-bounded variant; this unbounded one is kept for tests and
+    /// for callers that genuinely want "is any bridge alive at all".
+    pub fn any_vt_bridge_running() -> bool {
+        let entries = match process_table(std::time::Duration::ZERO) {
+            Some(t) => t,
+            None => return false,
+        };
+        entries.iter().any(|(_, _, name)| is_system_wide_bridge_candidate(name))
+    }
+
+    /// Name test shared by the system-wide bridge checks: a VT bridge CLIENT,
+    /// excluding the resident `wslservice.exe` (see `any_vt_bridge_running`).
+    fn is_system_wide_bridge_candidate(name: &str) -> bool {
+        let stem = name.strip_suffix(".exe").unwrap_or(name);
+        stem != "wslservice" && is_vt_bridge_exe(name)
+    }
+
+    /// How recently a bridge must have started to be treated as "possibly the
+    /// one this pane is booting" by the Ctrl+C boot-window guard.
+    ///
+    /// The reproduced #579 window is ~1-2s of cold WSL boot (the injected
+    /// Ctrl+C in the regression test lands 900ms after the launch).  10s is a
+    /// deliberately generous multiple of that so a slow cold boot on a loaded
+    /// machine is still covered, while being far below the lifetime of the
+    /// long-lived bridges that caused the false positive (a `wsl.exe` a user
+    /// left open is minutes to days old).
+    pub const BRIDGE_BOOT_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Current system time in FILETIME ticks (100ns since 1601).
+    fn now_filetime_ticks() -> u64 {
+        #[allow(non_snake_case)]
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct FILETIME { dwLowDateTime: u32, dwHighDateTime: u32 }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetSystemTimeAsFileTime(lp: *mut FILETIME);
+        }
         unsafe {
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if snap == INVALID_HANDLE || snap == 0 {
+            let mut ft = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            GetSystemTimeAsFileTime(&mut ft);
+            ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+        }
+    }
+
+    /// Wall-clock age of a live process, or `None` when its creation time
+    /// cannot be read (already gone, or a security context we cannot open
+    /// even with `PROCESS_QUERY_LIMITED_INFORMATION`).
+    pub fn process_age(pid: u32) -> Option<std::time::Duration> {
+        #[allow(non_snake_case)]
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct FILETIME { dwLowDateTime: u32, dwHighDateTime: u32 }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetProcessTimes(
+                h_process: isize,
+                lp_creation: *mut FILETIME,
+                lp_exit: *mut FILETIME,
+                lp_kernel: *mut FILETIME,
+                lp_user: *mut FILETIME,
+            ) -> i32;
+        }
+        let created = unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h == 0 || h == INVALID_HANDLE {
                 return None;
             }
-
-            let mut entries: Vec<(u32, u32, String)> = Vec::with_capacity(512);
-            let mut pe: PROCESSENTRY32W = std::mem::zeroed();
-            pe.dw_size = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-            if Process32FirstW(snap, &mut pe) != 0 {
-                entries.push((pe.th32_process_id, pe.th32_parent_process_id, exe_name_from_entry(&pe)));
-                while Process32NextW(snap, &mut pe) != 0 {
-                    entries.push((pe.th32_process_id, pe.th32_parent_process_id, exe_name_from_entry(&pe)));
-                }
+            let mut creation = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let ok = GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user);
+            CloseHandle(h);
+            if ok == 0 {
+                return None;
             }
-            CloseHandle(snap);
+            ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64)
+        };
+        // A clock step backwards (NTP correction) can make `now` precede the
+        // creation stamp; saturate to zero rather than wrap to ~584 years.
+        let ticks = now_filetime_ticks().saturating_sub(created);
+        Some(std::time::Duration::from_nanos(ticks.saturating_mul(100)))
+    }
 
-            // Descend to the deepest foreground leaf, skipping system
-            // processes, by following the highest-PID child at each level
-            // (a most-recently-created heuristic).  The iteration guard
-            // prevents pathological loops from PID-reuse cycles in the snapshot.
-            let mut cur = root_pid;
-            let mut leaf_name: Option<String> = None;
-            for _ in 0..64 {
-                let next = entries.iter()
-                    .filter(|(pid, ppid, name)| *ppid == cur && *pid != cur && !is_system_exe(name))
-                    .max_by_key(|(pid, _, _)| *pid);
-                match next {
-                    Some((pid, _, name)) => {
-                        cur = *pid;
-                        leaf_name = Some(name.clone());
-                    }
-                    None => break,
-                }
+    /// The PID of a VT bridge CLIENT (`wsl.exe`, `ssh.exe`, `wslhost.exe`,
+    /// ...) that started within `max_age`, if one is alive anywhere on the
+    /// system.  The age-bounded replacement for `any_vt_bridge_running` on
+    /// the Ctrl+C boot-window guard (issue #579).
+    ///
+    /// Why the bound is the right discriminator: the guard exists ONLY for
+    /// the ~1-2s cold-boot window in which a bridge the pane just launched is
+    /// parented by `wslservice` and attached to no console, so every
+    /// pane-scoped attribution (leaf walk, descendant BFS, console
+    /// membership) is structurally blind to it.  A bridge that has been alive
+    /// for longer than that is either already visible to those precise checks
+    /// or is nothing to do with this pane at all — and treating it as ours
+    /// suppressed the CTRL_C_EVENT broadcast for every ordinary shell pane on
+    /// the machine, which is what broke `send-keys C-c` against an in-process
+    /// cmdlet such as `Start-Sleep` whenever ANY unrelated `wsl.exe` was
+    /// alive (measured: mode 0x01F7 stripped, raw 0x03 ignored by pwsh).
+    ///
+    /// A candidate whose creation time cannot be read is NOT counted: the
+    /// boot-window bridge the guard defends was launched by the pane's own
+    /// shell and therefore runs under our token, where
+    /// `PROCESS_QUERY_LIMITED_INFORMATION` always succeeds.  An unopenable
+    /// process (another user, higher integrity) is by construction not ours.
+    pub fn recently_started_vt_bridge(max_age: std::time::Duration) -> Option<(u32, std::time::Duration)> {
+        let entries = process_table(std::time::Duration::ZERO)?;
+        entries.iter().find_map(|(pid, _, name)| {
+            let age = process_age(*pid);
+            if bridge_is_within_boot_window(name, age, max_age) {
+                Some((*pid, age.unwrap_or_default()))
+            } else {
+                None
             }
+        })
+    }
 
-            // The process whose Ctrl+C behavior matters is the deepest
-            // foreground leaf.  If the root has no children, classify the root
-            // itself — a bare shell prompt resolves to pwsh/cmd (shell), while a
-            // directly-exec'd pane (create_window_raw) resolves to the program
-            // it ran, which may be a live TUI that must NOT be force-signalled.
-            let fg_name = leaf_name.or_else(|| {
-                entries.iter()
-                    .find(|(pid, _, _)| *pid == root_pid)
-                    .map(|(_, _, name)| name.clone())
-            });
+    /// The pure decision `recently_started_vt_bridge` applies per candidate,
+    /// split out so the fresh-vs-stale discrimination is unit testable
+    /// without needing a real `wsl.exe` on the machine running the suite.
+    ///
+    /// `age == None` means the creation time could not be read, which is NOT
+    /// counted — see `recently_started_vt_bridge`.
+    fn bridge_is_within_boot_window(
+        name: &str,
+        age: Option<std::time::Duration>,
+        max_age: std::time::Duration,
+    ) -> bool {
+        is_system_wide_bridge_candidate(name) && matches!(age, Some(a) if a <= max_age)
+    }
 
-            match fg_name {
-                Some(name) => Some(is_shell_exe(&name) || is_vt_bridge_exe(&name)),
-                // Root not present in the snapshot (rare race): default to shell
-                // so the established interrupt behavior is preserved.
-                None => Some(true),
+    /// True when the console holding `console_pids` contains a plain native
+    /// application — a member that is not psmux itself, not console
+    /// infrastructure, not a shell, and not a VT bridge (e.g. a foreground
+    /// `ping.exe` under Git Bash).  Such a member is the legitimate recipient
+    /// of conhost's PROCESSED_INPUT Ctrl+C conversion, so the router must
+    /// NOT strip the flag then: stripping it silenced the ping interrupt
+    /// (measured, issue #579 regression during the boot-window fix).  With
+    /// only infrastructure/shells/bridges on the console, the conversion's
+    /// sole victim is a shell waiting on a bridge launch, and stripping is
+    /// what keeps a booting WSL alive.
+    pub fn console_has_plain_native_app(console_pids: &[u32]) -> bool {
+        let entries = match process_table(std::time::Duration::ZERO) {
+            Some(t) => t,
+            None => return false,
+        };
+        entries.iter().any(|(pid, _, name)| {
+            console_pids.contains(pid) && {
+                let stem = name.strip_suffix(".exe").unwrap_or(name.as_str());
+                !matches!(stem, "psmux" | "tmux" | "pmux" | "conhost" | "openconsole")
+                    && !is_shell_exe(name)
+                    && !is_vt_bridge_exe(name)
             }
+        })
+    }
+
+    /// True when any of the given PIDs names a VT bridge executable
+    /// (wsl.exe, ssh.exe, ...).  Part of the Ctrl+C router's console-scoped
+    /// guard (issue #579); see `console_broadcast_hits_bridge`.
+    pub fn any_vt_bridge(pids: &[u32]) -> bool {
+        let entries = match process_table(std::time::Duration::ZERO) {
+            Some(t) => t,
+            None => return false,
+        };
+        entries.iter().any(|(pid, _, name)| pids.contains(pid) && is_vt_bridge_exe(name))
+    }
+
+    /// Unix-family shells whose Windows builds are Cygwin/MSYS-based (Git
+    /// Bash, MSYS2, Cygwin).  Their runtime reacts to a console CTRL_C_EVENT
+    /// by delivering SIGINT to native child processes, which Cygwin
+    /// implements as a hard kill — the lethal half of issue #491/#579.
+    /// PowerShell/cmd are deliberately excluded: under them the broadcast is
+    /// harmless to bridges and still needed to interrupt cooked console apps
+    /// (ping, #346).
+    fn is_unix_shell_exe(name: &str) -> bool {
+        let stem = name.strip_suffix(".exe").unwrap_or(name);
+        matches!(stem,
+            "bash" | "sh" | "dash" | "zsh" | "fish"
+            | "ksh" | "tcsh" | "csh" | "busybox"
+        )
+    }
+
+    /// Issue #579: decide whether a CTRL_C_EVENT broadcast to the console
+    /// holding `console_pids` is unsafe, i.e. can kill a VT bridge
+    /// (wsl.exe, ssh.exe, ...).
+    ///
+    /// Two lethal shapes, both proven by reproduction:
+    ///   (a) the bridge is itself on the console — the broadcast reaches it
+    ///       directly and its default handler terminates it;
+    ///   (b) a Cygwin/MSYS shell (Git Bash, MSYS2, Cygwin) is on the console.
+    ///       Its runtime reacts to the broadcast by hard-killing the native
+    ///       children its OWN bookkeeping tracks — including a backgrounded
+    ///       `wsl.exe &` job.  This cannot be narrowed with a Windows
+    ///       process-tree walk: the MSYS fork stub that spawned the native
+    ///       child exits, leaving the child's Windows PPID pointing at a dead
+    ///       PID, so no PPID-based descendant scan can see the bridge
+    ///       (measured: the chain is intact seconds earlier and severed by
+    ///       Ctrl+C time), while Cygwin's internal process table still
+    ///       delivers the kill.
+    ///
+    /// A Cygwin shell needs no broadcast anyway: its pty line discipline turns
+    /// the raw 0x03 the call site writes into SIGINT for its foreground
+    /// process group, natives included — the same thing a plain mintty or
+    /// conhost Git Bash session does, and all tmux ever delivers.
+    ///
+    /// Fresh snapshot for the same reason as `foreground_is_shell`: this runs
+    /// on real user input, and a stale table could miss a just-launched
+    /// bridge.
+    pub fn console_broadcast_hits_bridge(console_pids: &[u32]) -> bool {
+        let entries = match process_table(std::time::Duration::ZERO) {
+            Some(t) => t,
+            None => return false,
+        };
+        entries.iter().any(|(pid, _, name)| {
+            console_pids.contains(pid) && (is_vt_bridge_exe(name) || is_unix_shell_exe(name))
+        })
+    }
+
+    /// Diagnostic used by the Ctrl+C router's debug log: classify one console
+    /// member the same way `console_broadcast_hits_bridge` does.
+    pub fn classify_console_member(pid: u32) -> String {
+        let entries = match process_table(std::time::Duration::ZERO) {
+            Some(t) => t,
+            None => return format!("{}: no-table", pid),
+        };
+        match entries.iter().find(|(p, _, _)| *p == pid) {
+            Some((_, ppid, name)) => format!(
+                "{}={} ppid={} bridge={} unix_shell={}",
+                pid, name, ppid,
+                is_vt_bridge_exe(name),
+                is_unix_shell_exe(name),
+            ),
+            None => format!("{}: not-in-table", pid),
         }
     }
 
@@ -2715,44 +3980,48 @@ pub mod process_info {
     /// This is used for mouse injection: VT bridge processes need VT mouse
     /// sequences written to the PTY master, not Win32 MOUSE_EVENT records.
     pub fn has_vt_bridge_descendant(root_pid: u32) -> bool {
-        unsafe {
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if snap == INVALID_HANDLE || snap == 0 { return false; }
+        // ZERO max_age, same reasoning as foreground_is_shell: this picks the
+        // mouse-injection transport for a real click, and its callers in
+        // window_ops already keep their own 2s per-pane cache in front of it.
+        let entries = match process_table(std::time::Duration::ZERO) {
+            Some(t) => t,
+            None => return false,
+        };
 
-            let mut entries: Vec<(u32, u32, String)> = Vec::with_capacity(256);
-            let mut pe: PROCESSENTRY32W = std::mem::zeroed();
-            pe.dw_size = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-
-            if Process32FirstW(snap, &mut pe) != 0 {
-                let name = exe_name_from_entry(&pe);
-                entries.push((pe.th32_process_id, pe.th32_parent_process_id, name));
-                while Process32NextW(snap, &mut pe) != 0 {
-                    let name = exe_name_from_entry(&pe);
-                    entries.push((pe.th32_process_id, pe.th32_parent_process_id, name));
-                }
-            }
-            CloseHandle(snap);
-
-            // BFS from root_pid to check all descendants
-            let mut queue: Vec<u32> = vec![root_pid];
-            let mut head = 0;
-            while head < queue.len() {
-                let parent = queue[head];
-                head += 1;
-                for (pid, ppid, name) in &entries {
-                    if *ppid == parent && *pid != root_pid
-                        && !queue.contains(pid)
-                    {
-                        if is_vt_bridge_exe(name) {
-                            return true;
-                        }
-                        queue.push(*pid);
+        // BFS from root_pid to check all descendants
+        let mut queue: Vec<u32> = vec![root_pid];
+        let mut head = 0;
+        while head < queue.len() {
+            let parent = queue[head];
+            head += 1;
+            for (pid, ppid, name) in entries.iter() {
+                if *ppid == parent && *pid != root_pid
+                    && !queue.contains(pid)
+                {
+                    if is_vt_bridge_exe(name) {
+                        return true;
                     }
+                    queue.push(*pid);
                 }
             }
-            false
         }
+        false
     }
+
+    // Path is relative to src/platform/process_info/ — an inline module inside a
+    // file-based module adds a directory level, so this needs one more `..` than
+    // the equivalent declaration in src/server/helpers.rs.
+    #[cfg(test)]
+    #[path = "../../../tests-rs/test_proc_table_cache.rs"]
+    mod tests_proc_table_cache;
+
+    #[cfg(test)]
+    #[path = "../../../tests-rs/test_issue579_any_vt_bridge.rs"]
+    mod tests_issue579_any_vt_bridge;
+
+    #[cfg(test)]
+    #[path = "../../../tests-rs/test_ctrlc_bridge_recency.rs"]
+    mod tests_ctrlc_bridge_recency;
 }
 
 #[cfg(not(windows))]
@@ -2760,8 +4029,14 @@ pub mod process_info {
     pub fn get_process_name(_pid: u32) -> Option<String> { None }
     pub fn get_process_cwd(_pid: u32) -> Option<String> { None }
     pub fn get_foreground_process_name(_pid: u32) -> Option<String> { None }
+    pub fn get_deepest_foreground_process_name(_pid: u32) -> Option<String> { None }
     pub fn get_foreground_cwd(_pid: u32) -> Option<String> { None }
     pub fn has_vt_bridge_descendant(_root_pid: u32) -> bool { false }
+    pub fn tree_has_vt_bridge_cached(_root_pid: u32) -> bool { false }
+    pub fn foreground_is_shell(_root_pid: u32) -> Option<bool> { None }
+    pub fn foreground_is_vt_bridge(_root_pid: u32) -> bool { false }
+    pub fn foreground_leaf_pid(_root_pid: u32) -> Option<u32> { None }
+    pub fn pid_in_pane_tree(_root_pid: u32, _pid: u32) -> bool { false }
 }
 
 // ─── UTF-16 Console Writer (Windows) ────────────────────────────────────
@@ -2791,6 +4066,11 @@ pub mod process_info {
 #[cfg(windows)]
 pub struct Utf16ConsoleWriter {
     handle: *mut std::ffi::c_void,
+    /// True when stdout is NOT a console (a Cygwin/MSYS pty pipe under
+    /// mintty, issue #474). `WriteConsoleW` fails with ERROR_INVALID_FUNCTION
+    /// on a pipe handle; flush() writes raw UTF-8 via `WriteFile` instead so
+    /// the byte stream reaches the terminal emulator on the other side.
+    pipe_output: bool,
     /// Frame buffer: accumulates all `write()` output so that `flush()`
     /// can emit the complete frame as a single `WriteConsoleW` call.
     /// This eliminates the visible top-to-bottom "curtain" repaint that
@@ -2811,9 +4091,56 @@ impl Utf16ConsoleWriter {
         }
         const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
         let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetConsoleMode(h: *mut std::ffi::c_void, mode: *mut u32) -> i32;
+        }
+        let mut mode: u32 = 0;
+        let pipe_output = handle.is_null()
+            || handle == (-1isize) as *mut std::ffi::c_void
+            || unsafe { GetConsoleMode(handle, &mut mode) } == 0;
         // Pre-allocate ~128KB for the frame buffer — large enough for a
         // typical full-screen frame's escape sequences without reallocation.
-        Self { handle, frame_buf: Vec::with_capacity(131072) }
+        Self { handle, pipe_output, frame_buf: Vec::with_capacity(131072) }
+    }
+
+    /// Write raw UTF-8 bytes via `WriteFile` — the output path when stdout is
+    /// a pipe (mintty / Cygwin pty) rather than a console.
+    fn write_raw(&self, bytes: &[u8]) -> std::io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn WriteFile(
+                h: *mut std::ffi::c_void,
+                buf: *const u8,
+                len: u32,
+                written: *mut u32,
+                overlapped: *mut std::ffi::c_void,
+            ) -> i32;
+        }
+        let mut total: usize = 0;
+        while total < bytes.len() {
+            let mut written: u32 = 0;
+            let ok = unsafe {
+                WriteFile(
+                    self.handle,
+                    bytes.as_ptr().add(total),
+                    (bytes.len() - total) as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if written == 0 {
+                break;
+            }
+            total += written as usize;
+        }
+        Ok(())
     }
 
     /// Write a valid UTF-8 string via `WriteConsoleW`.
@@ -2885,6 +4212,159 @@ pub fn set_bold_is_bright(on: bool) {
     BOLD_IS_BRIGHT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+// ── Process priority (issue #608) ───────────────────────────────────────────
+//
+// Windows hands its foreground boost to whoever owns the foreground WINDOW.
+// The psmux server owns no window at all, and the attach client draws inside a
+// console window that the terminal host owns, so neither process is ever the
+// one Windows decides to favour. On a box that is merely busy that costs
+// nothing. On a heavily oversubscribed one it means the keystroke path queues
+// behind every compute job on the machine, which is the lag reported in #608.
+//
+// tmux has no equivalent. It never calls setpriority or nice anywhere in its
+// source, because on Linux the CFS scheduler already favours a process that
+// spends its life blocked on a read: interactivity is inferred from the sleep
+// pattern rather than granted to a window. This knob is therefore a Windows
+// specific extension, not a tmux parity item.
+
+/// Priority class psmux's own processes run at unless something overrides it.
+pub const DEFAULT_PRIORITY: &str = "above-normal";
+
+/// The values `priority` and `PSMUX_PRIORITY` accept, in the order shown to a
+/// user who got one wrong.
+pub const PRIORITY_VALUES: &[&str] = &["normal", "above-normal", "high"];
+
+const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+
+/// Canonical spelling of an accepted priority value, or `None` if it is not one.
+///
+/// Deliberately narrow. `realtime` is not offered at any spelling: it outranks
+/// most of the kernel's own threads and a wedged psmux at that class can make a
+/// machine unusable. `idle` and `below-normal` are not offered either, because
+/// they would make the reported symptom worse rather than better.
+pub fn normalize_priority(value: &str) -> Option<&'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "normal" => Some("normal"),
+        "above-normal" | "above_normal" | "abovenormal" => Some("above-normal"),
+        "high" => Some("high"),
+        _ => None,
+    }
+}
+
+fn priority_class(value: &str) -> Option<u32> {
+    match normalize_priority(value)? {
+        "normal" => Some(NORMAL_PRIORITY_CLASS),
+        "above-normal" => Some(ABOVE_NORMAL_PRIORITY_CLASS),
+        "high" => Some(HIGH_PRIORITY_CLASS),
+        _ => None,
+    }
+}
+
+/// `PSMUX_PRIORITY` as a canonical value, or `None` when it is unset, empty or
+/// unusable. Silent: the one place that warns about a bad value is startup.
+pub fn env_priority() -> Option<&'static str> {
+    let raw = std::env::var("PSMUX_PRIORITY").ok()?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    normalize_priority(&raw)
+}
+
+/// Resolve the class this process should run at.
+///
+/// `PSMUX_PRIORITY` outranks the `priority` option, so a user can climb out of
+/// a bad configured value from the shell they start psmux in without editing a
+/// config file. `warn` is for the startup call only: the option arms re-resolve
+/// on every `set -g priority` and must not print on each one.
+pub fn resolve_priority(from_option: Option<&str>, warn: bool) -> String {
+    if let Ok(raw) = std::env::var("PSMUX_PRIORITY") {
+        if !raw.trim().is_empty() {
+            match normalize_priority(&raw) {
+                Some(v) => return v.to_string(),
+                None if warn => eprintln!(
+                    "psmux: PSMUX_PRIORITY: unknown value '{}' (expected {}); ignoring it",
+                    raw.trim(),
+                    PRIORITY_VALUES.join(", ")
+                ),
+                None => {}
+            }
+        }
+    }
+    from_option
+        .and_then(normalize_priority)
+        .unwrap_or(DEFAULT_PRIORITY)
+        .to_string()
+}
+
+/// The class a claiming client wants its server to end up at, resolved under
+/// the documented precedence (env, then the `priority` option in the config
+/// file, then the default).
+///
+/// This exists so `claim-session -p <value>` is built the same way at all three
+/// send sites (#608). The resolution happens on the CLIENT because that is the
+/// only process that can see the user's shell environment: a warm standby was
+/// spawned by an earlier server generation and inherits ITS environment, never
+/// the claimant's.
+pub fn claim_priority_arg() -> String {
+    resolve_priority(crate::config::priority_from_config().as_deref(), false)
+}
+
+/// Set THIS process's priority class. Never raises pane children: a Windows
+/// child created without an explicit class flag gets NORMAL_PRIORITY_CLASS
+/// unless its creator is idle or below-normal, so the shells and programs psmux
+/// spawns stay where the user expects them.
+///
+/// Fail open. A refused SetPriorityClass (a restricted token, a job object that
+/// caps the class) returns false and is otherwise ignored, because losing a few
+/// milliseconds of scheduling is never a reason to refuse to start.
+#[cfg(windows)]
+pub fn set_process_priority(value: &str) -> bool {
+    let Some(class) = priority_class(value) else {
+        return false;
+    };
+    #[link(name = "kernel32")]
+    extern "system" {
+        // *mut c_void to match the other GetCurrentProcess declaration in the
+        // crate (src/paths.rs); a second shape trips clashing_extern_declarations.
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn SetPriorityClass(handle: *mut std::ffi::c_void, class: u32) -> i32;
+    }
+    unsafe { SetPriorityClass(GetCurrentProcess(), class) != 0 }
+}
+
+#[cfg(not(windows))]
+pub fn set_process_priority(value: &str) -> bool {
+    priority_class(value).is_some()
+}
+
+/// This process's current class as one of the accepted names, or `None` when it
+/// is something psmux never sets. Used by the tests and by `#{priority}`-style
+/// introspection rather than by the runtime itself.
+#[cfg(windows)]
+pub fn current_process_priority() -> Option<&'static str> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        // *mut c_void to match the other GetCurrentProcess declaration in the
+        // crate (src/paths.rs); a second shape trips clashing_extern_declarations.
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn GetPriorityClass(handle: *mut std::ffi::c_void) -> u32;
+    }
+    let class = unsafe { GetPriorityClass(GetCurrentProcess()) };
+    match class {
+        NORMAL_PRIORITY_CLASS => Some("normal"),
+        ABOVE_NORMAL_PRIORITY_CLASS => Some("above-normal"),
+        HIGH_PRIORITY_CLASS => Some("high"),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+pub fn current_process_priority() -> Option<&'static str> {
+    None
+}
+
 /// Returns true when an SGR parameter list contains only ASCII digits and
 /// `;` separators (the shape crossterm emits).  Anything else (`:` subparams,
 /// private markers) is left untouched.
@@ -2934,7 +4414,7 @@ fn push_dec_u16(out: &mut Vec<u8>, mut v: u16) {
 fn rewrite_sgr_params(params: &[u8], out: &mut Vec<u8>) {
     let tokens: Vec<&[u8]> = params.split(|&c| c == b';').collect();
     let mut first = true;
-    let mut push = |tok: &[u8], out: &mut Vec<u8>, first: &mut bool| {
+    let push = |tok: &[u8], out: &mut Vec<u8>, first: &mut bool| {
         if !*first {
             out.push(b';');
         }
@@ -3089,9 +4569,15 @@ impl std::io::Write for Utf16ConsoleWriter {
         };
 
         if valid > 0 {
-            // Safety: we just validated this range is valid UTF-8.
-            let s = unsafe { std::str::from_utf8_unchecked(&processed[..valid]) };
-            self.write_wide(s)?;
+            if self.pipe_output {
+                // Pipe (Cygwin pty) output: the terminal on the other side
+                // consumes raw UTF-8; WriteConsoleW would fail on this handle.
+                self.write_raw(&processed[..valid])?;
+            } else {
+                // Safety: we just validated this range is valid UTF-8.
+                let s = unsafe { std::str::from_utf8_unchecked(&processed[..valid]) };
+                self.write_wide(s)?;
+            }
         }
 
         // Rebuild the frame buffer: any pending UTF-8 tail first, then the
@@ -3346,57 +4832,67 @@ pub mod caret {
     pub fn destroy() {}
 }
 
-/// On Windows ConPTY, Shift+Enter is misreported by crossterm:
+/// Last-resort modifier recovery for Enter on terminals that cannot encode one.
 ///
-/// VS Code's xterm.js sends `\x1b\r` (ESC + CR) for Shift+Enter.
-/// ConPTY interprets the ESC prefix as Alt, so crossterm reports
-/// `KeyModifiers::ALT` instead of `KeyModifiers::SHIFT`.
+/// VT has no encoding for a modified Return, so a terminal that has nothing
+/// better to say sends a bare `\r` and the modifier is simply gone by the time
+/// psmux sees the key.  #121 papered over that by polling `GetAsyncKeyState`.
 ///
-/// This function polls the physical keyboard state to detect the real
-/// modifiers and remaps accordingly.
+/// A poll reads the keyboard **now**, not at the time the key event was
+/// generated, so it loses the race whenever event processing lags the
+/// keystroke: the user has already let Shift go and Shift+Enter silently
+/// becomes Enter, which in a node TUI means "submit" instead of "newline".
+/// That is issue #611, and it gets worse the busier the host is.
+///
+/// The information is normally right there in the event.  Measured on Windows
+/// 11 26200 with crossterm 0.29:
+///
+/// ```text
+///   real Shift+Enter typed into Windows Terminal, seen by the ConPTY child:
+///     REC DOWN vk=0x0D scan=0x1C uChar=0x000D ctrl=0x0010 [SHIFT]
+///   which crossterm reports as:
+///     KEY code=Enter mods=KeyModifiers(SHIFT) kind=Press
+///
+///   the bytes 1b 0d (VS Code / the Windows Terminal sendInput workaround),
+///   written into a pseudoconsole in ONE write:
+///     REC DOWN vk=0x0D scan=0x1C uChar=0x000D ctrl=0x0002 [LALT]
+/// ```
+///
+/// So whenever the event carries **any** modifier it already answers the
+/// question, and the poll can only corrupt it with stale hardware state (the
+/// old code stripped a genuine ALT off the `1b 0d` form whenever the physical
+/// Shift happened to still be down).  The poll is therefore consulted only for
+/// a completely unmodified Enter, where nothing else is left to consult.
 #[cfg(windows)]
 pub fn augment_enter_shift(key: &mut crossterm::event::KeyEvent) {
+    augment_enter_shift_with(key, || {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetAsyncKeyState(vKey: i32) -> i16;
+        }
+        const VK_SHIFT: i32 = 0x10;
+        unsafe { GetAsyncKeyState(VK_SHIFT) < 0 }
+    })
+}
+
+/// [`augment_enter_shift`] with the hardware poll injected, so the "the event
+/// wins over the poll" rule can be tested without a keyboard.
+#[cfg(windows)]
+pub fn augment_enter_shift_with<F: FnOnce() -> bool>(
+    key: &mut crossterm::event::KeyEvent,
+    shift_is_down: F,
+) {
     use crossterm::event::{KeyCode, KeyModifiers};
 
     if !matches!(key.code, KeyCode::Enter) {
         return;
     }
-    if key.modifiers.contains(KeyModifiers::SHIFT) {
+    // The event already recorded what was held AT EVENT TIME.  Trust it.
+    if !key.modifiers.is_empty() {
         return;
     }
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetAsyncKeyState(vKey: i32) -> i16;
-    }
-
-    const VK_SHIFT: i32 = 0x10;
-    const VK_CONTROL: i32 = 0x11;
-    const VK_MENU: i32 = 0x12; // Alt
-
-    unsafe {
-        let shift_down = GetAsyncKeyState(VK_SHIFT) < 0;
-        let ctrl_down = GetAsyncKeyState(VK_CONTROL) < 0;
-        let alt_down = GetAsyncKeyState(VK_MENU) < 0;
-
-        if shift_down {
-            key.modifiers.insert(KeyModifiers::SHIFT);
-            // Windows Terminal + crossterm sometimes reports a phantom CONTROL
-            // modifier on the Press event for Shift+Enter while the physical
-            // Ctrl key is not held.  Remove it.
-            if !ctrl_down && key.modifiers.contains(KeyModifiers::CONTROL) {
-                key.modifiers.remove(KeyModifiers::CONTROL);
-            }
-            if !alt_down && key.modifiers.contains(KeyModifiers::ALT) {
-                key.modifiers.remove(KeyModifiers::ALT);
-            }
-        } else if !shift_down && !ctrl_down && !alt_down {
-            // No physical modifiers held; ConPTY may have injected a phantom
-            // ALT from ESC+CR.  Already handled by the early return for SHIFT
-            // above, but guard plain Enter too.
-        } else if !shift_down && alt_down {
-            // Physical Alt is held, leave as is.
-        }
+    if shift_is_down() {
+        key.modifiers.insert(KeyModifiers::SHIFT);
     }
 }
 
@@ -3475,3 +4971,377 @@ mod tests_char_to_vk;
 #[cfg(windows)]
 #[path = "../tests-rs/test_ctrlc_shell_classify.rs"]
 mod tests_ctrlc_shell_classify;
+
+// ─── Cygwin/MSYS pty (pipe) client support — issue #474 ─────────────────────
+//
+// When the psmux client runs under mintty (Git Bash, MSYS2) or any other
+// Cygwin-style pty, stdin/stdout are named pipes, not a console. Console
+// size APIs cannot see the real terminal there; the size instead comes from
+// XTWINOPS (`CSI 18 t` query → `CSI 8 ; rows ; cols t` reply) parsed by the
+// VT input reader, which stores it here for the TUI backend to consume.
+
+/// Terminal size override for pipe-mode clients, packed as `cols << 16 | rows`.
+/// Zero means "not in pipe mode / not yet known" and the backend falls through
+/// to the console size APIs.
+static PIPE_TERM_SIZE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Record the real terminal size reported over a raw VT pipe.
+pub fn set_pipe_term_size(cols: u16, rows: u16) {
+    if cols == 0 || rows == 0 {
+        return;
+    }
+    PIPE_TERM_SIZE.store(((cols as u32) << 16) | rows as u32, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The pipe-mode terminal size, when one has been reported.
+pub fn pipe_term_size() -> Option<(u16, u16)> {
+    let v = PIPE_TERM_SIZE.load(std::sync::atomic::Ordering::SeqCst);
+    if v == 0 {
+        None
+    } else {
+        Some(((v >> 16) as u16, (v & 0xFFFF) as u16))
+    }
+}
+
+/// Maps a ratatui colour onto the crossterm colour crossterm 0.29 writes.
+fn to_crossterm_color(c: ratatui::style::Color) -> crossterm::style::Color {
+    use crossterm::style::Color as C;
+    use ratatui::style::Color as R;
+    match c {
+        R::Reset => C::Reset,
+        R::Black => C::Black,
+        R::Red => C::DarkRed,
+        R::Green => C::DarkGreen,
+        R::Yellow => C::DarkYellow,
+        R::Blue => C::DarkBlue,
+        R::Magenta => C::DarkMagenta,
+        R::Cyan => C::DarkCyan,
+        R::Gray => C::Grey,
+        R::DarkGray => C::DarkGrey,
+        R::LightRed => C::Red,
+        R::LightGreen => C::Green,
+        R::LightYellow => C::Yellow,
+        R::LightBlue => C::Blue,
+        R::LightMagenta => C::Magenta,
+        R::LightCyan => C::Cyan,
+        R::White => C::White,
+        R::Indexed(i) => C::AnsiValue(i),
+        R::Rgb(r, g, b) => C::Rgb { r, g, b },
+    }
+}
+
+/// A copy of ratatui-crossterm's private `ModifierDiff::queue`, needed because
+/// [`PsmuxBackend::draw`] runs its own cell loop to add the extended
+/// underline styles ratatui cannot express (issue #589).
+fn queue_modifier_diff<W: std::io::Write>(
+    w: &mut W,
+    from: ratatui::style::Modifier,
+    to: ratatui::style::Modifier,
+) -> std::io::Result<()> {
+    use crossterm::queue;
+    use crossterm::style::{Attribute as A, SetAttribute};
+    use ratatui::style::Modifier as M;
+
+    let removed = from - to;
+    if removed.contains(M::REVERSED) {
+        queue!(w, SetAttribute(A::NoReverse))?;
+    }
+    let reset_intensity =
+        removed.contains(M::BOLD) || removed.contains(M::DIM);
+    if reset_intensity {
+        queue!(w, SetAttribute(A::NormalIntensity))?;
+        if to.contains(M::DIM) {
+            queue!(w, SetAttribute(A::Dim))?;
+        }
+        if to.contains(M::BOLD) {
+            queue!(w, SetAttribute(A::Bold))?;
+        }
+    }
+    if removed.contains(M::ITALIC) {
+        queue!(w, SetAttribute(A::NoItalic))?;
+    }
+    if removed.contains(M::UNDERLINED) {
+        queue!(w, SetAttribute(A::NoUnderline))?;
+    }
+    if removed.contains(M::CROSSED_OUT) {
+        queue!(w, SetAttribute(A::NotCrossedOut))?;
+    }
+    if removed.contains(M::HIDDEN) {
+        queue!(w, SetAttribute(A::NoHidden))?;
+    }
+    if removed.contains(M::SLOW_BLINK) || removed.contains(M::RAPID_BLINK) {
+        queue!(w, SetAttribute(A::NoBlink))?;
+    }
+
+    let added = to - from;
+    if added.contains(M::REVERSED) {
+        queue!(w, SetAttribute(A::Reverse))?;
+    }
+    if added.contains(M::BOLD) && !reset_intensity {
+        queue!(w, SetAttribute(A::Bold))?;
+    }
+    if added.contains(M::ITALIC) {
+        queue!(w, SetAttribute(A::Italic))?;
+    }
+    if added.contains(M::UNDERLINED) {
+        queue!(w, SetAttribute(A::Underlined))?;
+    }
+    if added.contains(M::DIM) && !reset_intensity {
+        queue!(w, SetAttribute(A::Dim))?;
+    }
+    if added.contains(M::CROSSED_OUT) {
+        queue!(w, SetAttribute(A::CrossedOut))?;
+    }
+    if added.contains(M::HIDDEN) {
+        queue!(w, SetAttribute(A::Hidden))?;
+    }
+    if added.contains(M::SLOW_BLINK) {
+        queue!(w, SetAttribute(A::SlowBlink))?;
+    }
+    if added.contains(M::RAPID_BLINK) {
+        queue!(w, SetAttribute(A::RapidBlink))?;
+    }
+    Ok(())
+}
+
+/// Same cell loop as `CrosstermBackend::draw`, with one addition: psmux
+/// smuggles the extended underline style (SGR `4:0` .. `4:5`) through three
+/// unused high bits of ratatui's `Modifier` (see `rendering::UL_STYLE_SHIFT`),
+/// because ratatui has no modifier for double, curly, dotted or dashed
+/// underscores.  Those bits are masked off here and turned into the matching
+/// crossterm attribute, which emits `CSI 4:N m`, the same bytes tmux writes
+/// through `Smulx` (tmux `tty.c` `tty_attributes`).  Issue #589.
+///
+/// Kept as a free function over any `Write` so it can be driven from a test
+/// with a plain byte buffer; `PsmuxWriter` is a real console handle.
+pub fn draw_cells<'a, W, I>(w: &mut W, content: I) -> std::io::Result<()>
+where
+    W: std::io::Write,
+    I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+{
+    use crossterm::cursor::MoveTo;
+    use crossterm::queue;
+    use crossterm::style::{
+        Attribute as CtAttribute, Color as CtColor, Print, SetAttribute,
+        SetBackgroundColor, SetForegroundColor,
+    };
+    use ratatui::style::Modifier;
+
+    let mut fg = ratatui::style::Color::Reset;
+    let mut bg = ratatui::style::Color::Reset;
+    let mut underline_color = ratatui::style::Color::Reset;
+    let mut modifier = Modifier::empty();
+    let mut ul_style: u8 = 0;
+    let mut last_pos: Option<(u16, u16)> = None;
+    for (x, y, cell) in content {
+        if !matches!(last_pos, Some((px, py)) if x == px + 1 && y == py) {
+            queue!(*w, MoveTo(x, y))?;
+        }
+        last_pos = Some((x, y));
+
+        let cell_modifier = crate::rendering::strip_ul_style(cell.modifier);
+        if cell_modifier != modifier {
+            queue_modifier_diff(&mut *w, modifier, cell_modifier)?;
+            modifier = cell_modifier;
+        }
+
+        // The extended style is emitted after the modifier diff on
+        // purpose: the diff may have written a plain `4`, and `4:3` must
+        // come last to win.  A style of 0 means "no underline" and is
+        // already covered by the diff's `24`.
+        let cell_ul = if cell_modifier.contains(Modifier::UNDERLINED) {
+            crate::rendering::ul_style_of(cell.modifier).max(1)
+        } else {
+            0
+        };
+        if cell_ul != ul_style {
+            match cell_ul {
+                1 => queue!(*w, SetAttribute(CtAttribute::Underlined))?,
+                2 => queue!(*w, SetAttribute(CtAttribute::DoubleUnderlined))?,
+                3 => queue!(*w, SetAttribute(CtAttribute::Undercurled))?,
+                4 => queue!(*w, SetAttribute(CtAttribute::Underdotted))?,
+                5 => queue!(*w, SetAttribute(CtAttribute::Underdashed))?,
+                _ => {}
+            }
+            ul_style = cell_ul;
+        }
+
+        if cell.fg != fg {
+            queue!(*w, SetForegroundColor(to_crossterm_color(cell.fg)))?;
+            fg = cell.fg;
+        }
+        if cell.bg != bg {
+            queue!(*w, SetBackgroundColor(to_crossterm_color(cell.bg)))?;
+            bg = cell.bg;
+        }
+        if cell.underline_color != underline_color {
+            write_underline_color(w, cell.underline_color)?;
+            underline_color = cell.underline_color;
+        }
+
+        queue!(*w, Print(cell.symbol()))?;
+    }
+
+    queue!(
+        *w,
+        SetForegroundColor(CtColor::Reset),
+        SetBackgroundColor(CtColor::Reset),
+    )?;
+    write_underline_color(w, ratatui::style::Color::Reset)?;
+    queue!(*w, SetAttribute(CtAttribute::Reset))
+}
+
+/// Writes the SGR 58 underline colour in the COLON subparameter form, and SGR
+/// 59 to clear it.
+///
+/// crossterm's `SetUnderlineColor` emits the semicolon form (`58;5;9`), which
+/// the Windows system conhost does not understand: it skips the 58, then reads
+/// the remaining arguments as ordinary SGR parameters, so `58;5;9` arrives at
+/// the outer terminal as blink plus strikethrough and `58;2;255;0;0` ends in a
+/// `0` that resets every attribute.  The colon form is passed through
+/// untouched by conhost, is what tmux's own `Setulc`/`Setulc1` capabilities
+/// use (tmux `tty-features.c:157`), and is what Windows Terminal, `WezTerm`
+/// and `kitty` accept.  Issue #589.
+fn write_underline_color<W: std::io::Write>(
+    w: &mut W,
+    color: ratatui::style::Color,
+) -> std::io::Result<()> {
+    use ratatui::style::Color as R;
+    match color {
+        R::Reset => w.write_all(b"\x1b[59m"),
+        R::Rgb(r, g, b) => {
+            write!(w, "\x1b[58:2::{r}:{g}:{b}m")
+        }
+        other => {
+            let idx = match other {
+                R::Black => 0,
+                R::Red => 1,
+                R::Green => 2,
+                R::Yellow => 3,
+                R::Blue => 4,
+                R::Magenta => 5,
+                R::Cyan => 6,
+                R::Gray => 7,
+                R::DarkGray => 8,
+                R::LightRed => 9,
+                R::LightGreen => 10,
+                R::LightYellow => 11,
+                R::LightBlue => 12,
+                R::LightMagenta => 13,
+                R::LightCyan => 14,
+                R::White => 15,
+                R::Indexed(i) => i,
+                _ => return Ok(()),
+            };
+            write!(w, "\x1b[58:5:{idx}m")
+        }
+    }
+}
+
+/// TUI backend for the psmux client: [`ratatui::backend::CrosstermBackend`]
+/// over [`PsmuxWriter`], with one twist — `size()`/`window_size()` consult the
+/// pipe-mode override first so a client attached over a Cygwin pty or a
+/// no-ConPTY SSH channel renders at the real terminal size even though the
+/// console size APIs cannot see that terminal. Outside pipe mode the override
+/// is never set and every call delegates.
+pub struct PsmuxBackend {
+    inner: ratatui::backend::CrosstermBackend<PsmuxWriter>,
+}
+
+impl PsmuxBackend {
+    pub fn new(writer: PsmuxWriter) -> Self {
+        Self { inner: ratatui::backend::CrosstermBackend::new(writer) }
+    }
+}
+
+// The client's shutdown path drives the backend directly as an `io::Write`
+// (crossterm `execute!` for SGR/cursor resets) — delegate to the inner
+// CrosstermBackend, which forwards to the writer.
+impl std::io::Write for PsmuxBackend {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        std::io::Write::write(&mut self.inner, buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::Write::flush(&mut self.inner)
+    }
+}
+
+impl ratatui::backend::Backend for PsmuxBackend {
+    type Error = std::io::Error;
+
+    /// Same cell loop as `CrosstermBackend::draw`, with one addition: psmux
+    /// smuggles the extended underline style (SGR `4:0` .. `4:5`) through
+    /// three unused high bits of ratatui's `Modifier` (see
+    /// `rendering::UL_STYLE_SHIFT`), because ratatui has no modifier for
+    /// double, curly, dotted or dashed underscores.  Those bits are masked off
+    /// here and turned into the matching crossterm attribute, which emits
+    /// `CSI 4:N m`, the same bytes tmux writes through `Smulx` (tmux `tty.c`
+    /// `tty_attributes`).  Issue #589.
+    fn draw<'a, I>(&mut self, content: I) -> std::io::Result<()>
+    where
+        I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+    {
+        draw_cells(&mut self.inner, content)
+    }
+
+    fn hide_cursor(&mut self) -> std::io::Result<()> {
+        ratatui::backend::Backend::hide_cursor(&mut self.inner)
+    }
+
+    fn show_cursor(&mut self) -> std::io::Result<()> {
+        ratatui::backend::Backend::show_cursor(&mut self.inner)
+    }
+
+    fn get_cursor_position(&mut self) -> std::io::Result<ratatui::layout::Position> {
+        ratatui::backend::Backend::get_cursor_position(&mut self.inner)
+    }
+
+    fn set_cursor_position<P: Into<ratatui::layout::Position>>(&mut self, position: P) -> std::io::Result<()> {
+        ratatui::backend::Backend::set_cursor_position(&mut self.inner, position)
+    }
+
+    fn clear(&mut self) -> std::io::Result<()> {
+        ratatui::backend::Backend::clear(&mut self.inner)
+    }
+
+    fn clear_region(&mut self, clear_type: ratatui::backend::ClearType) -> std::io::Result<()> {
+        ratatui::backend::Backend::clear_region(&mut self.inner, clear_type)
+    }
+
+    fn append_lines(&mut self, n: u16) -> std::io::Result<()> {
+        ratatui::backend::Backend::append_lines(&mut self.inner, n)
+    }
+
+    fn size(&self) -> std::io::Result<ratatui::layout::Size> {
+        if let Some((cols, rows)) = pipe_term_size() {
+            return Ok(ratatui::layout::Size::new(cols, rows));
+        }
+        ratatui::backend::Backend::size(&self.inner)
+    }
+
+    fn window_size(&mut self) -> std::io::Result<ratatui::backend::WindowSize> {
+        if let Some((cols, rows)) = pipe_term_size() {
+            return Ok(ratatui::backend::WindowSize {
+                columns_rows: ratatui::layout::Size::new(cols, rows),
+                pixels: ratatui::layout::Size::new(0, 0),
+            });
+        }
+        ratatui::backend::Backend::window_size(&mut self.inner)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        ratatui::backend::Backend::flush(&mut self.inner)
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue589_undercurl.rs"]
+mod tests_issue589_undercurl;
+
+#[cfg(all(test, windows))]
+#[path = "../tests-rs/test_issue599_data_root_mutex.rs"]
+mod tests_issue599_data_root_mutex;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue608_priority.rs"]
+mod tests_issue608_priority;

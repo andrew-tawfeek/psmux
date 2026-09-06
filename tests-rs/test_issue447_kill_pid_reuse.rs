@@ -65,7 +65,7 @@ fn wait_until_dead(pid: u32, timeout_ms: u64) -> bool {
     !pid_alive(pid)
 }
 
-/// The raw primitive (guard DISABLED via u64::MAX) kills an unrelated process
+/// The raw primitive (guard DISABLED via None) kills an unrelated process
 /// purely by PID. This documents the underlying capability the PID-reuse race
 /// weaponizes, and is the exact mode used by detach-client -P (kill_parent).
 #[test]
@@ -73,8 +73,8 @@ fn terminate_pid_unguarded_kills_by_raw_pid() {
     let (mut bystander, pid) = spawn_bystander();
     assert!(pid_alive(pid), "bystander should be alive right after spawn");
 
-    // u64::MAX disables the reuse guard -> unconditional kill.
-    terminate_pid(pid, u64::MAX);
+    // None disables the reuse guard -> unconditional kill.
+    terminate_pid(pid, None);
 
     assert!(
         wait_until_dead(pid, 3000),
@@ -105,7 +105,7 @@ fn guarded_terminate_rejects_pid_reused_after_cutoff() {
 
     // The sweep asks to kill this PID believing it was a descendant, but the
     // real process was created after the cutoff -> guard must skip it.
-    terminate_pid(pid, cutoff);
+    terminate_pid(pid, Some(cutoff));
 
     // Give any (erroneous) termination time to take effect, then assert SURVIVAL.
     std::thread::sleep(std::time::Duration::from_millis(300));
@@ -115,7 +115,7 @@ fn guarded_terminate_rejects_pid_reused_after_cutoff() {
     );
 
     // Cleanup: kill it for real with the guard disabled.
-    terminate_pid(pid, u64::MAX);
+    terminate_pid(pid, None);
     let _ = wait_until_dead(pid, 3000);
     let _ = innocent.wait();
 }
@@ -132,7 +132,7 @@ fn guarded_terminate_still_kills_genuine_descendant() {
     std::thread::sleep(std::time::Duration::from_millis(200));
     let cutoff = now_filetime();
 
-    terminate_pid(pid, cutoff);
+    terminate_pid(pid, Some(cutoff));
 
     assert!(
         wait_until_dead(pid, 3000),
@@ -157,7 +157,7 @@ fn creation_filetime_ordering_is_monotonic() {
     assert!(created > before, "creation time must be after a pre-spawn cutoff");
     assert!(created <= after, "creation time must be at/before a post-spawn instant");
 
-    terminate_pid(pid, u64::MAX);
+    terminate_pid(pid, None);
     let _ = wait_until_dead(pid, 3000);
     let _ = child.wait();
 }
@@ -169,10 +169,24 @@ fn creation_filetime_ordering_is_monotonic() {
 /// absent from the pre-snapshot descendant set.
 #[test]
 fn collect_descendants_misses_children_spawned_after_snapshot() {
+    // Synthetic PIDs have no live process to query creation times from, so use
+    // the injectable variant with a synthetic clock where every edge is
+    // genuine (each child created after its parent). Without this, the
+    // BSOD-guard edge validation would (correctly) refuse to traverse
+    // unverifiable PIDs and mask what this test is actually about: one-shot
+    // snapshot timing.
+    let mut clock = |pid: u32| -> Option<u64> {
+        match pid {
+            1000 => Some(100),
+            1001 => Some(200),
+            1002 => Some(300),
+            _ => None,
+        }
+    };
     // Simulated process table AT snapshot time: root 1000 has one child 1001.
     let root = 1000u32;
     let table_at_snapshot: Vec<(u32, u32)> = vec![(root, 1), (1001, root)];
-    let descs_before = collect_descendants_from_table(&table_at_snapshot, root);
+    let descs_before = collect_descendants_from_table_with(&table_at_snapshot, root, &mut clock);
     assert!(
         descs_before.contains(&1001),
         "existing child must be found in the snapshot"
@@ -185,7 +199,7 @@ fn collect_descendants_misses_children_spawned_after_snapshot() {
     // Later, root spawns grandchild 1002 (child of 1001). The kill loop only
     // ever iterates descs_before, so 1002 is NEVER swept -> orphan leak.
     let table_later: Vec<(u32, u32)> = vec![(root, 1), (1001, root), (1002, 1001)];
-    let descs_after = collect_descendants_from_table(&table_later, root);
+    let descs_after = collect_descendants_from_table_with(&table_later, root, &mut clock);
     assert!(
         descs_after.contains(&1002),
         "a fresh snapshot WOULD have found 1002"

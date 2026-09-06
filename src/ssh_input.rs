@@ -48,8 +48,10 @@
 //! Set `PSMUX_SSH_DEBUG=1` to write a detailed trace of every INPUT_RECORD
 //! and emitted event to `~/.psmux/ssh_input.log`.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
@@ -65,15 +67,17 @@ use crossterm::event::{
 ///  2. A regular `write_all` to stdout (belt-and-suspenders).
 ///
 /// Call this **after** crossterm's `EnableMouseCapture` and `InputSource::new`.
+///
+/// The DEC private mode escape sequences for mouse reporting:
+///   1000 = basic mouse tracking
+///   1002 = button-event tracking (drag)
+///   1003 = any-event tracking (motion)
+///   1006 = SGR extended mouse format
+#[cfg(windows)]
+const MOUSE_ENABLE: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h";
+
 #[cfg(windows)]
 pub fn send_mouse_enable() {
-    // The DEC private mode escape sequences for mouse reporting:
-    //   1000 = basic mouse tracking
-    //   1002 = button-event tracking (drag)
-    //   1003 = any-event tracking (motion)
-    //   1006 = SGR extended mouse format
-    const MOUSE_ENABLE: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h";
-
     // Issue #457: on builds whose ConPTY cannot round-trip VT mouse over SSH,
     // enabling mouse reporting is actively dangerous.  The bypass WriteFile
     // below reaches the client terminal even when ConPTY would otherwise have
@@ -85,9 +89,11 @@ pub fn send_mouse_enable() {
     if !conpty_mouse_supported() {
         ssh_debug_log(&format!(
             "send_mouse_enable: SUPPRESSED — Windows build {} < {} cannot accept \
-             mouse over SSH (issue #457); leaving mouse reporting disabled",
+             mouse over SSH (issue #457); leaving mouse reporting disabled. \
+             Set {}=1 to override if this host's conhost handles mouse (issue #573)",
             windows_build_number().map_or_else(|| "unknown".to_string(), |b| b.to_string()),
             CONPTY_MOUSE_MIN_BUILD,
+            FORCE_MOUSE_ENV,
         ));
         return;
     }
@@ -198,6 +204,112 @@ pub fn send_mouse_enable() {
     // On Unix, crossterm's EnableMouseCapture already works correctly.
 }
 
+/// Keep-alive re-arm of mouse reporting, safe to call periodically in ANY
+/// input mode — unlike [`send_mouse_enable`], which is only safe in VT input
+/// mode (see the local-console branch below for why).
+///
+/// Windows Terminal can silently drop a ConPTY client's mouse registration
+/// (observed after window resizes and across long-lived local sessions):
+/// keys keep flowing but WT stops reporting mouse entirely until the DECSET
+/// 1000/1002/1003/1006 registration is re-written to the output stream.
+/// Historically psmux re-sent it only in SSH mode, so a local WT session
+/// stayed mouse-dead until the client restarted (detach/reattach).
+///
+/// Mode routing:
+///  * pipe mode (mintty / Cygwin pty / no-PTY SSH) — re-send the curated pipe
+///    mode set (which deliberately excludes 1003 motion reporting).
+///  * VT input mode (SSH / JediTerm / WezTerm) — full [`send_mouse_enable`],
+///    including the stdin VTI restore and the DSR probe.
+///  * local Windows console — write ONLY the DECSET bytes and re-assert
+///    `ENABLE_MOUSE_INPUT`.  The full function must not run here: its stdin
+///    restore forces `ENABLE_VIRTUAL_TERMINAL_INPUT` on, which makes conhost
+///    deliver keystrokes as VT byte sequences that the crossterm
+///    INPUT_RECORD reader would surface as garbled text; and the DSR probe's
+///    `\x1b[0n` reply would leak into the active pane as ESC [ 0 n
+///    keystrokes.
+#[cfg(windows)]
+pub fn send_mouse_keepalive() {
+    if pipe_mode_active() {
+        pipe_send_modes_enable();
+        return;
+    }
+    if needs_vt_input() {
+        send_mouse_enable();
+        return;
+    }
+    // `PSMUX_FORCE_MOUSE=0` is an explicit "no mouse on this host" opt-out and
+    // still silences the whole keep-alive.
+    if !keepalive_reasserts_mouse_input() {
+        return;
+    }
+    // Issue #457's build gate covers the DECSET BYTE WRITES only.  On old
+    // conhost builds the bypass write below could reach the terminal, and the
+    // SGR report the terminal then sent back through the ConPTY input pipe
+    // fast-failed that build's VT input parser.  Re-asserting the Win32
+    // `ENABLE_MOUSE_INPUT` flag carries none of that risk and must NOT be
+    // gated: it is the only part of this function that actually restores the
+    // registration (issue #597, see `keepalive_reasserts_mouse_input`).
+    let write_decset_registration = conpty_mouse_supported();
+    // Belt-and-suspenders pair mirroring send_mouse_enable: raw WriteFile on
+    // the console output handle plus a buffered stdout write.  Both are
+    // idempotent for the terminal, so re-sending every refresh is harmless.
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetStdHandle(nStdHandle: u32) -> *mut std::ffi::c_void;
+            fn WriteFile(
+                hFile: *mut std::ffi::c_void,
+                lpBuffer: *const u8,
+                nNumberOfBytesToWrite: u32,
+                lpNumberOfBytesWritten: *mut u32,
+                lpOverlapped: *mut std::ffi::c_void,
+            ) -> i32;
+            fn GetConsoleMode(h: *mut std::ffi::c_void, mode: *mut u32) -> i32;
+            fn SetConsoleMode(h: *mut std::ffi::c_void, mode: u32) -> i32;
+        }
+        const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+        const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+        let h = GetStdHandle(STD_OUTPUT_HANDLE);
+        if write_decset_registration && !h.is_null() && h != (-1isize) as *mut std::ffi::c_void {
+            let mut written: u32 = 0;
+            let _ = WriteFile(
+                h,
+                MOUSE_ENABLE.as_ptr(),
+                MOUSE_ENABLE.len() as u32,
+                &mut written,
+                std::ptr::null_mut(),
+            );
+        }
+        // Re-assert ENABLE_MOUSE_INPUT if a console reset cleared it.  VTI
+        // (0x0200) is intentionally left alone — see the doc comment.
+        //
+        // This is the load-bearing line of the whole function: under ConPTY a
+        // client's own mouse DECSET bytes never reach the terminal (conhost
+        // absorbs them), so the terminal's mouse registration is driven purely
+        // by this console flag, which conhost mirrors outward as
+        // `\x1b[?1003;1006h` / `\x1b[?1003;1006l`.
+        let hin = GetStdHandle(STD_INPUT_HANDLE);
+        if !hin.is_null() && hin != (-1isize) as *mut std::ffi::c_void {
+            let mut mode: u32 = 0;
+            if GetConsoleMode(hin, &mut mode) != 0 && mode & 0x0010 == 0 {
+                SetConsoleMode(hin, mode | 0x0010);
+            }
+        }
+    }
+    if write_decset_registration {
+        use std::io::Write;
+        let mut out = io::stdout().lock();
+        let _ = out.write_all(MOUSE_ENABLE);
+        let _ = out.flush();
+    }
+}
+
+#[cfg(not(windows))]
+pub fn send_mouse_keepalive() {
+    // Unix terminals keep the registration from crossterm's startup
+    // EnableMouseCapture; no keep-alive needed.
+}
+
 // ─── Public API ──────────────────────────────────────────────────────────────
 
 /// Returns `true` when the current process appears to run inside an SSH session.
@@ -223,6 +335,14 @@ pub fn needs_vt_input() -> bool {
     is_ssh_session()
         || std::env::var("TERMINAL_EMULATOR")
             .map_or(false, |v| v.contains("JetBrains"))
+        // WezTerm on Windows is a ConPTY-based VT terminal that writes VT mouse
+        // escape sequences to the ConPTY input pipe, exactly like JediTerm.
+        // ConPTY does not translate these into MOUSE_EVENT records, so without
+        // the VT input parser the raw SGR bytes (e.g. "\x1b[<35;..M") leak
+        // through as KEY_EVENT text into the active pane. Detect WezTerm via the
+        // env vars it always sets and route it through the VT input path.
+        || std::env::var("TERM_PROGRAM").map_or(false, |v| v == "WezTerm")
+        || std::env::var_os("WEZTERM_PANE").is_some()
 }
 
 /// Returns the Windows build number (e.g. 19045 for Win10 22H2, 22631 for
@@ -269,12 +389,142 @@ pub fn windows_build_number() -> Option<u32> {
 /// tears down the ConPTY and kills the pane process (issue #457).
 pub const CONPTY_MOUSE_MIN_BUILD: u32 = 22523;
 
+/// Environment override for the build gate (issue #573).
+///
+/// The gate below is deliberately conservative: it refuses mouse on every build
+/// under [`CONPTY_MOUSE_MIN_BUILD`], while the crash that motivated it was only
+/// ever measured on Win10-era conhost (19041/19045).  Later ConPTY generations
+/// that still do not forward the DECSET, Windows Server 2022 (20348) being the
+/// reported case, relied entirely on the bypass write that the gate removes,
+/// so they lost mouse outright with no way to get it back.
+///
+/// `PSMUX_FORCE_MOUSE=1` re-enables mouse on such a host; `=0` pins it off on a
+/// modern build whose conhost misbehaves.  Unset keeps the build check.
+pub const FORCE_MOUSE_ENV: &str = "PSMUX_FORCE_MOUSE";
+
+/// Parses [`FORCE_MOUSE_ENV`] into an explicit yes/no.  Unset, empty, or
+/// unrecognised values yield `None`, meaning "fall back to the build check"
+/// rather than silently picking a side.
+pub fn forced_mouse_setting() -> Option<bool> {
+    let raw = std::env::var(FORCE_MOUSE_ENV).ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 /// Returns `true` only when this host's ConPTY can safely accept VT mouse
 /// input over SSH.  When the build is unknown we err on the side of **not**
 /// enabling mouse: a non-functional mouse is acceptable, a crashed session is
 /// not (issue #457).
+///
+/// [`FORCE_MOUSE_ENV`] overrides the build check in both directions (#573).
 pub fn conpty_mouse_supported() -> bool {
+    if let Some(forced) = forced_mouse_setting() {
+        return forced;
+    }
     windows_build_number().map_or(false, |b| b >= CONPTY_MOUSE_MIN_BUILD)
+}
+
+/// Does this host need the Win32 `MOUSE_EVENT` record bypass for mouse events
+/// other than the wheel (issue #597 follow up)?
+///
+/// [`CONPTY_MOUSE_MIN_BUILD`] documents an INPUT direction defect: below that
+/// build conhost's inbound VT parser does not hand an SGR mouse report
+/// (`\x1b[<…M`) written into a ConPTY input pipe to the child.  psmux writes
+/// exactly such a report into every pane (`write_mouse_to_pty`), so on those
+/// builds the pipe channel is dead and the only thing that reaches the child is
+/// the Win32 record psmux injects with `WriteConsoleInputW`.  That record
+/// channel was wheel only ("fixes #277"), so an application that reads records
+/// (crossterm, Bubble Tea, PSReadLine, a native Win32 TUI) got the wheel on
+/// Windows 10 and nothing else: no clicks, no releases, no drags.
+///
+/// The reporter measured both halves on real 19045 (#597): a crossterm app
+/// received every wheel notch through the record bypass, while a node child
+/// waiting on VT bytes received nothing at all.  Widening the record channel on
+/// these builds cannot deliver twice, because the pipe write that would be the
+/// other copy is precisely what conhost drops there.
+///
+/// Deliberately NOT routed through [`forced_mouse_setting`].
+/// `PSMUX_FORCE_MOUSE` is about the CLIENT to terminal direction (whether psmux
+/// may write mouse DECSET out over SSH); this is a property of the pane's
+/// conhost in the opposite direction, and the two are independent.  An unknown
+/// build answers `false`, keeping today's behaviour rather than guessing.
+///
+/// `PSMUX_FAKE_WIN_BUILD` moves the answer for diagnostics and tests, since the
+/// branch is otherwise unreachable on a modern host.
+pub fn conpty_needs_mouse_record_bypass() -> bool {
+    windows_build_number().map_or(false, |b| b < CONPTY_MOUSE_MIN_BUILD)
+}
+
+/// Server-wide last-resort override for the #598 wheel gate (issue #613,
+/// the shape proposed by PR #614).
+///
+/// The durable half of #613 is `window_ops::wheel_auth`: a pane that ever
+/// satisfied a mouse signal keeps its authorization for as long as the process
+/// that earned it lives, so a child's `SetConsoleMode` can no longer revoke
+/// it.  This env var is for the residue the latch cannot reach — a pane whose
+/// application asked through NEITHER signal at any point in its life, which is
+/// reachable when conhost swallows an app's DECSET before psmux ever parses it
+/// and the app is in libuv raw mode so the console bit is off as well.
+///
+/// The narrower and preferred spelling is the pane option
+/// `set-option -p -t %N @mouse-force on`, which is the scope the #598 damage is
+/// decided at.  This one is kept because a user with many such panes should not
+/// have to set it on each, and because it is what the reporter of #613 built
+/// and tested on the affected machine.
+///
+/// Because it is server wide it re-exposes the #598 damage for panes that
+/// genuinely do not read the mouse: htop reads the raw report as keystrokes and
+/// fills its search prompt with the digits.  It stays opt-in and off by default
+/// for exactly that reason.
+///
+/// Deliberately NOT routed through [`forced_mouse_setting`], for the same
+/// reason [`conpty_needs_mouse_record_bypass`] is not: `PSMUX_FORCE_MOUSE` is
+/// the CLIENT to terminal direction (may psmux write mouse DECSET out), while
+/// this is whether a report psmux ALREADY holds may be delivered into a pane.
+pub const FORCE_WHEEL_ENV: &str = "PSMUX_FORCE_WHEEL";
+
+/// Whether [`FORCE_WHEEL_ENV`] authorizes the wheel past the #598 gate.
+///
+/// Accepts the same spellings as [`forced_mouse_setting`], but collapses to a
+/// plain `bool`: there is no third state to express, since "keep the gate" is
+/// already what every non-affirmative value means.
+pub fn wheel_gate_forced() -> bool {
+    std::env::var(FORCE_WHEEL_ENV).map_or(false, |raw| {
+        matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    })
+}
+
+/// Whether the local-console keep-alive may re-assert `ENABLE_MOUSE_INPUT`
+/// on this host (issue #597).
+///
+/// Under ConPTY a client's own mouse DECSET bytes never reach the terminal:
+/// conhost absorbs `\x1b[?1000h`/`1002h`/`1003h`/`1006h` written to stdout
+/// (by `WriteFile` on the raw handle just as much as by `WriteConsoleW`) and
+/// mirrors mouse state outward on its own, from the Win32 `ENABLE_MOUSE_INPUT`
+/// flag, as `\x1b[?1003;1006h` / `\x1b[?1003;1006l`.  That console flag is
+/// therefore the ONLY registration channel a local client has, and crossterm
+/// already sets it at startup on every Windows build (`EnableMouseCapture`
+/// answers `is_ansi_code_supported() == false`, so it always takes the
+/// `SetConsoleMode` path).
+///
+/// Windows Terminal drops a long-lived local client's registration on its own
+/// (see the keep-alive doc comment).  Gating the restore behind
+/// [`conpty_mouse_supported`] therefore protected nothing — the session had
+/// been running with mouse reporting on since startup anyway — while making
+/// that loss PERMANENT on every build below [`CONPTY_MOUSE_MIN_BUILD`].  Once
+/// the terminal is told `\x1b[?1003;1006l` it falls back to alternate-scroll
+/// and turns the wheel into Up/Down arrow keys, which psmux then forwards into
+/// the pane; that is the "scroll wheel is sending arrow keys" report.
+///
+/// The issue #457 hazard is unrelated to this flag: it is about SGR reports
+/// arriving as VT bytes on the ConPTY INPUT pipe, which only the VT input path
+/// (`send_mouse_enable`) feeds.  `PSMUX_FORCE_MOUSE=0` still turns the whole
+/// keep-alive off for anyone who needs mouse pinned dead.
+pub fn keepalive_reasserts_mouse_input() -> bool {
+    forced_mouse_setting() != Some(false)
 }
 
 /// Unified input source — abstracts over crossterm (local) and SSH VT (remote).
@@ -288,9 +538,150 @@ pub fn conpty_mouse_supported() -> bool {
 ///     }
 /// }
 /// ```
+/// How long a bare Escape is held back waiting for the key a terminal sent
+/// along with it.
+///
+/// This is the local-path twin of the SSH reader's `ESC_TIMEOUT_MS`, and it is
+/// the same idea as tmux's `escape-time`: `tty-keys.c` treats a lone `\033`
+/// with nothing behind it as a *partial* key and arms a timer, delivering a
+/// plain Escape only when that timer fires.  50 ms matches what the SSH path
+/// has used since #397.
+pub(crate) const ESC_COALESCE_MS: u64 = 50;
+
+/// Folds a bare Escape that is immediately followed by Enter into one
+/// `Alt+Enter` event (issue #611).
+///
+/// Windows Terminal, VS Code's xterm.js and the `sendInput` keybinding that
+/// Claude Code's `/terminal-setup` installs all encode Shift+Enter as the two
+/// bytes `1b 0d`.  ConPTY's input parser normally hands those over as a single
+/// `VK_RETURN` record carrying `LEFT_ALT_PRESSED`, but when the pair lands in
+/// two separate reads (which is exactly what a loaded host produces) it emits
+/// an Escape record and an Enter record instead.  Forwarding those two as
+/// independent keys makes a readline style child see a lone ESC (cancel)
+/// followed by CR (submit) rather than a newline.
+///
+/// tmux solves the same problem in `tty_keys_next`: `\033` followed by another
+/// byte becomes that key with `KEYC_META` (one key, two bytes consumed), and
+/// `input_key_write` then emits the `\033` prefix and the key's own bytes back
+/// to back.  `encode_key_event` already turns `Alt+Enter` into a single
+/// `\x1b\r`, so producing one merged event is all that is needed here.
+pub struct EscCoalesce {
+    /// When the held Escape arrived.  `None` when nothing is held.
+    pending: Option<Instant>,
+    /// Events that have to be handed out before more are read, used when a
+    /// held Escape has to be released in front of the key that ended its
+    /// window.
+    queue: VecDeque<Event>,
+    /// Off on Unix: crossterm's own VT parser already folds `\x1b\r` into
+    /// Alt+Enter there, so holding Escape back would only add latency.
+    enabled: bool,
+    /// Length of the hold window.
+    window: Duration,
+}
+
+impl EscCoalesce {
+    pub fn new(enabled: bool) -> Self {
+        EscCoalesce {
+            pending: None,
+            queue: VecDeque::new(),
+            enabled,
+            window: Duration::from_millis(ESC_COALESCE_MS),
+        }
+    }
+
+    fn escape_event() -> Event {
+        make_key(KeyCode::Esc, KeyModifiers::empty())
+    }
+
+    /// Feed one event straight from the terminal.
+    ///
+    /// Returns the event the client should see, or `None` when the event was
+    /// absorbed: either a bare Escape that is now being held, or the key
+    /// release belonging to one.
+    pub fn feed(&mut self, ev: Event, now: Instant) -> Option<Event> {
+        if !self.enabled {
+            return Some(ev);
+        }
+        if self.pending.is_some() {
+            match ev {
+                // ESC then Enter: the pair every terminal that cannot encode a
+                // modified Enter falls back to.  Merge into one Alt+Enter, the
+                // way tmux merges `\033` + byte into a META key.  Ctrl+Enter is
+                // left alone because it has its own byte (0x0a) and must not
+                // gain a spurious Alt.
+                Event::Key(k)
+                    if matches!(k.code, KeyCode::Enter)
+                        && matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+                        && !k.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    self.pending = None;
+                    let mut merged = k;
+                    merged.modifiers.insert(KeyModifiers::ALT);
+                    merged.kind = KeyEventKind::Press;
+                    Some(Event::Key(merged))
+                }
+                // The release of the very Escape being held is not "another
+                // key" and must not close the window.
+                Event::Key(k)
+                    if k.kind == KeyEventKind::Release && matches!(k.code, KeyCode::Esc) =>
+                {
+                    None
+                }
+                other => {
+                    self.pending = None;
+                    self.queue.push_back(other);
+                    Some(Self::escape_event())
+                }
+            }
+        } else {
+            match ev {
+                Event::Key(k)
+                    if matches!(k.code, KeyCode::Esc)
+                        && k.modifiers.is_empty()
+                        && matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
+                    self.pending = Some(now);
+                    None
+                }
+                other => Some(other),
+            }
+        }
+    }
+
+    /// Milliseconds left on the held Escape, `None` when nothing is held.
+    pub fn deadline_ms(&self, now: Instant) -> Option<u64> {
+        self.pending.map(|t| {
+            self.window
+                .saturating_sub(now.saturating_duration_since(t))
+                .as_millis() as u64
+        })
+    }
+
+    /// Release a held Escape whose window has run out.
+    pub fn expire(&mut self, now: Instant) -> Option<Event> {
+        match self.pending {
+            Some(t) if now.saturating_duration_since(t) >= self.window => {
+                self.pending = None;
+                Some(Self::escape_event())
+            }
+            _ => None,
+        }
+    }
+
+    /// Take the next already-decided event, if any.
+    pub fn pop(&mut self) -> Option<Event> {
+        self.queue.pop_front()
+    }
+}
+
 pub enum InputSource {
     /// Local terminal — delegates to `crossterm::event`.
-    Crossterm,
+    Crossterm {
+        /// Holds a bare Escape for `ESC_COALESCE_MS` so an ESC+CR pair split
+        /// across two console reads still reaches the pane as one `\x1b\r`
+        /// (issue #611).
+        esc: RefCell<EscCoalesce>,
+    },
     /// SSH session on Windows — reads via a background thread + VT parser.
     #[cfg(windows)]
     Ssh {
@@ -299,6 +690,13 @@ pub enum InputSource {
 }
 
 impl InputSource {
+    /// A local crossterm source with the Escape coalescer armed on Windows.
+    pub fn crossterm() -> Self {
+        InputSource::Crossterm {
+            esc: RefCell::new(EscCoalesce::new(cfg!(windows))),
+        }
+    }
+
     /// Create a new input source.
     ///
     /// When `ssh == true` **and** running on Windows, spawns the SSH VT reader
@@ -306,7 +704,7 @@ impl InputSource {
     /// with zero overhead.
     pub fn new(ssh: bool) -> io::Result<Self> {
         if !ssh {
-            return Ok(InputSource::Crossterm);
+            return Ok(InputSource::crossterm());
         }
 
         #[cfg(windows)]
@@ -316,7 +714,7 @@ impl InputSource {
                 Err(e) => {
                     // Log to file instead of stderr (raw mode garbles eprintln).
                     ssh_debug_log(&format!("SSH VT input init failed: {}; falling back to crossterm", e));
-                    Ok(InputSource::Crossterm)
+                    Ok(InputSource::crossterm())
                 }
             }
         }
@@ -325,7 +723,7 @@ impl InputSource {
         {
             // On Unix, crossterm already reads raw VT bytes and handles mouse.
             let _ = ssh;
-            Ok(InputSource::Crossterm)
+            Ok(InputSource::crossterm())
         }
     }
 
@@ -333,18 +731,50 @@ impl InputSource {
     #[inline]
     pub fn read_timeout(&self, timeout: Duration) -> io::Result<Option<Event>> {
         match self {
-            InputSource::Crossterm => {
-                if crossterm::event::poll(timeout)? {
-                    Ok(Some(crossterm::event::read()?))
-                } else {
-                    Ok(None)
+            InputSource::Crossterm { esc } => {
+                let mut esc = esc.borrow_mut();
+                if let Some(ev) = esc.pop() {
+                    return Ok(Some(ev));
+                }
+                let mut left = timeout;
+                loop {
+                    // Never wait past the held Escape's deadline, otherwise a
+                    // lone Escape would sit in the coalescer for a whole idle
+                    // poll interval instead of its 50 ms window.
+                    let now = Instant::now();
+                    let wait = match esc.deadline_ms(now) {
+                        Some(ms) => left.min(Duration::from_millis(ms)),
+                        None => left,
+                    };
+                    let started = Instant::now();
+                    if crossterm::event::poll(wait)? {
+                        let ev = crossterm::event::read()?;
+                        if let Some(out) = esc.feed(ev, Instant::now()) {
+                            return Ok(Some(out));
+                        }
+                    }
+                    if let Some(ev) = esc.expire(Instant::now()) {
+                        return Ok(Some(ev));
+                    }
+                    left = left.saturating_sub(started.elapsed());
+                    if left.is_zero() {
+                        return Ok(None);
+                    }
                 }
             }
             #[cfg(windows)]
             InputSource::Ssh { rx } => match rx.recv_timeout(timeout) {
                 Ok(evt) => Ok(Some(evt)),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(None),
+                // Reader thread gone = stdin is gone (pty closed, SSH stream
+                // ended). Returning Ok(None) here would leave the client
+                // spinning forever on a dead terminal (recv on a disconnected
+                // channel returns immediately, so the loop also burns CPU).
+                // Surface it as an error so the client detaches and exits.
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "terminal input stream closed",
+                )),
             },
         }
     }
@@ -353,11 +783,20 @@ impl InputSource {
     #[inline]
     pub fn try_read(&self) -> io::Result<Option<Event>> {
         match self {
-            InputSource::Crossterm => {
-                if crossterm::event::poll(Duration::ZERO)? {
-                    Ok(Some(crossterm::event::read()?))
-                } else {
-                    Ok(None)
+            InputSource::Crossterm { esc } => {
+                let mut esc = esc.borrow_mut();
+                if let Some(ev) = esc.pop() {
+                    return Ok(Some(ev));
+                }
+                loop {
+                    if crossterm::event::poll(Duration::ZERO)? {
+                        let ev = crossterm::event::read()?;
+                        if let Some(out) = esc.feed(ev, Instant::now()) {
+                            return Ok(Some(out));
+                        }
+                        continue;
+                    }
+                    return Ok(esc.expire(Instant::now()));
                 }
             }
             #[cfg(windows)]
@@ -668,7 +1107,18 @@ impl VtParser {
             '\r' | '\n' => emit(make_key(KeyCode::Enter, KeyModifiers::empty())),
             '\t' => emit(make_key(KeyCode::Tab, KeyModifiers::empty())),
             '\x7f' => emit(make_key(KeyCode::Backspace, KeyModifiers::empty())),
-            '\x08' => emit(make_key(KeyCode::Backspace, KeyModifiers::empty())),
+            // NOTE: 0x08 deliberately has NO arm here.  It falls through to the
+            // Ctrl+A..Ctrl+Z arm below, which turns it into C-h, matching tmux
+            // exactly: writing a raw 0x08 into a real tmux client pty fires
+            // `bind-key -n C-h` and not `bind-key -n C-BSpace` (measured against
+            // tmux 3.4).  A special case used to sit here mapping 0x08 to an
+            // UNMODIFIED Backspace, which dropped the modifier on this path the
+            // same way the console path did before #610: over SSH, WezTerm and
+            // JetBrains terminals (every client where needs_vt_input() is true)
+            // both Ctrl+Backspace and Ctrl+H reached the pane as 0x7f instead of
+            // 0x08, so PSReadLine deleted one character instead of killing a
+            // word and no `bind-key C-h` could ever match.  Plain Backspace is
+            // unaffected: terminals send 0x7f for it, handled by the arm above.
             '\0' => emit(make_key(KeyCode::Char(' '), KeyModifiers::CONTROL)),
             c if c as u32 >= 1 && (c as u32) <= 26 => {
                 // Ctrl+A … Ctrl+Z
@@ -860,6 +1310,17 @@ impl VtParser {
             'Z' => emit(make_key(KeyCode::BackTab, KeyModifiers::SHIFT)),
             'I' if self.pidx <= 1 && self.params[0] == 0 => emit(Event::FocusGained),
             'O' if self.pidx <= 1 && self.params[0] == 0 => emit(Event::FocusLost),
+            // XTWINOPS text-area size report `\x1b[8;rows;cols t` — the reply
+            // to our `\x1b[18t` query. This is how the client learns (and
+            // tracks) the terminal size when attached over a Cygwin/MSYS pty
+            // (mintty, issue #474), where no console resize events exist.
+            't' if self.pidx >= 3 && self.params[0] == 8 => {
+                let rows = self.params[1];
+                let cols = self.params[2];
+                if rows > 0 && cols > 0 {
+                    emit(Event::Resize(cols, rows));
+                }
+            }
             '~' => self.dispatch_tilde(mods, emit),
             _ => {} // Unknown — silently discard.
         }
@@ -1207,6 +1668,41 @@ fn vk_to_keycode(vk: u16) -> Option<KeyCode> {
     }
 }
 
+/// Fold ConPTY's VT-input NUL record onto `C-Space` (issue #508).
+///
+/// With `ENABLE_VIRTUAL_TERMINAL_INPUT` set, conhost re-encodes every
+/// NUL-producing chord — Ctrl+Space, Ctrl+@, Ctrl+2, Ctrl+Shift+2, or a
+/// literal 0x00 byte written by a win32-input-mode terminal such as WezTerm —
+/// as the single KEY_EVENT
+///
+/// ```text
+/// vk=VK_2 (0x32)  u_char=0  ctrl=CTRL|SHIFT
+/// ```
+///
+/// the same encoding issue #504 measured on the native input path.  The
+/// `u_char == 0` branch of the reader cannot hand this to the VT parser
+/// (there is no character to feed), and `vk_to_keycode` has no `VK_2` entry,
+/// so the key evaporated and a `C-Space` prefix was dead under WezTerm.
+///
+/// Mirror tmux (`tty-keys.c`: "C-Space is special"), the Ground-state `'\0'`
+/// arm of the VT parser, and `fold_nul_to_ctrl_space` on the native path:
+/// emit `Char(' ')` with CONTROL, SHIFT stripped, ALT preserved.  ALT-bearing
+/// records are excluded, matching the native fold's AltGr guard.
+#[cfg(windows)]
+fn vk_nul_to_ctrl_space(vk: u16, mods: KeyModifiers) -> Option<(KeyCode, KeyModifiers)> {
+    if vk == 0x32
+        && mods.contains(KeyModifiers::CONTROL)
+        && !mods.contains(KeyModifiers::ALT)
+    {
+        Some((
+            KeyCode::Char(' '),
+            mods.difference(KeyModifiers::SHIFT) | KeyModifiers::CONTROL,
+        ))
+    } else {
+        None
+    }
+}
+
 /// Extract crossterm `KeyModifiers` from Win32 `dwControlKeyState`.
 #[cfg(windows)]
 fn vk_modifiers(state: u32) -> KeyModifiers {
@@ -1223,10 +1719,7 @@ fn vk_modifiers(state: u32) -> KeyModifiers {
 #[cfg(windows)]
 static SSH_LOG: std::sync::LazyLock<std::sync::Mutex<Option<std::fs::File>>> =
     std::sync::LazyLock::new(|| {
-        let home = std::env::var("USERPROFILE")
-            .or_else(|_| std::env::var("HOME"))
-            .unwrap_or_default();
-        let dir = format!("{}/.psmux", home);
+        let dir = crate::paths::psmux_dir();
         let _ = std::fs::create_dir_all(&dir);
         let f = std::fs::OpenOptions::new()
             .create(true)
@@ -1249,6 +1742,11 @@ fn ssh_debug_log(msg: &str) {
         }
     }
 }
+
+/// No-op on non-Windows: the SSH reader thread and its log file are
+/// Windows-only (`SSH_LOG` above is not built there).
+#[cfg(not(windows))]
+fn ssh_debug_log(_msg: &str) {}
 
 /// True when verbose per-event logging is enabled.
 #[cfg(windows)]
@@ -1325,9 +1823,11 @@ fn start_ssh_reader() -> io::Result<std::sync::mpsc::Receiver<Event>> {
         fn GetStdHandle(nStdHandle: u32) -> *mut c_void;
         fn GetConsoleMode(h: *mut c_void, mode: *mut u32) -> i32;
         fn SetConsoleMode(h: *mut c_void, mode: u32) -> i32;
+        // *mut c_void buffer to match the declaration in platform.rs: the two
+        // modules each define their own INPUT_RECORD view of the same ABI.
         fn ReadConsoleInputW(
             h: *mut c_void,
-            buf: *mut INPUT_RECORD,
+            buf: *mut c_void,
             len: u32,
             read: *mut u32,
         ) -> i32;
@@ -1559,7 +2059,7 @@ fn start_ssh_reader() -> io::Result<std::sync::mpsc::Receiver<Event>> {
                 let ok = unsafe {
                     ReadConsoleInputW(
                         handle,
-                        records.as_mut_ptr(),
+                        records.as_mut_ptr() as *mut _,
                         records.len() as u32,
                         &mut count,
                     )
@@ -1625,7 +2125,15 @@ fn start_ssh_reader() -> io::Result<std::sync::mpsc::Receiver<Event>> {
                                     parser.cancel_escape();
 
                                     let mods = vk_modifiers(key.control_key_state);
-                                    if let Some(code) = vk_to_keycode(key.virtual_key_code) {
+                                    if let Some((code, folded)) =
+                                        vk_nul_to_ctrl_space(key.virtual_key_code, mods)
+                                    {
+                                        let evt = make_key(code, folded);
+                                        if verbose {
+                                            ssh_debug_log(&format!("  → emit(nul-fold): {:?}", evt));
+                                        }
+                                        if tx.send(evt).is_err() { alive = false; }
+                                    } else if let Some(code) = vk_to_keycode(key.virtual_key_code) {
                                         let evt = make_key(code, mods);
                                         if verbose {
                                             ssh_debug_log(&format!("  → emit(vk): {:?}", evt));
@@ -1702,6 +2210,32 @@ fn start_ssh_reader() -> io::Result<std::sync::mpsc::Receiver<Event>> {
     Ok(rx)
 }
 
+/// Test-only window onto the VT input parser.
+///
+/// `VtParser` and its `feed` are private, and the #610 regression tests live
+/// beside the rest of that issue's unit tests rather than in this module, so
+/// they need one narrow accessor to pin what a single input byte decodes to.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// Feed one byte through a fresh parser and return the first key event it
+    /// produces, as a `(code, modifiers)` pair.
+    pub(crate) fn decode_vt_byte(b: u8) -> Option<(KeyCode, KeyModifiers)> {
+        let mut parser = VtParser::new();
+        let mut out: Option<(KeyCode, KeyModifiers)> = None;
+        let mut sink = |e: Event| {
+            if let Event::Key(k) = e {
+                if out.is_none() {
+                    out = Some((k.code, k.modifiers));
+                }
+            }
+        };
+        parser.feed(b as char, &mut sink);
+        out
+    }
+}
+
 #[cfg(test)]
 #[path = "../tests-rs/test_ssh_vt_paste.rs"]
 mod tests;
@@ -1709,3 +2243,317 @@ mod tests;
 #[cfg(test)]
 #[path = "../tests-rs/test_issue457_ssh_mouse_build_gate.rs"]
 mod tests_issue457_ssh_mouse_build_gate;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue616_vt_unicode_key.rs"]
+mod tests_issue616_vt_unicode_key;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue573_mouse_force_override.rs"]
+mod tests_issue573_mouse_force_override;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue597_mouse_keepalive_reassert.rs"]
+mod tests_issue597_mouse_keepalive_reassert;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_windows10_ssh_mouse.rs"]
+mod tests_windows10_ssh_mouse;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_pr468_wezterm_vt_input.rs"]
+mod tests_pr468_wezterm_vt_input;
+
+#[cfg(test)]
+#[cfg(windows)]
+#[path = "../tests-rs/test_issue508_wezterm_vt_cspace.rs"]
+mod tests_issue508_wezterm_vt_cspace;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_issue611_shift_enter_event_modifiers.rs"]
+mod tests_issue611_shift_enter_event_modifiers;
+
+// ─── Raw VT pipe client input — issue #474 / Windows 10 SSH ────────────────
+//
+// Under mintty (Git Bash, MSYS2) the client's stdin is a Cygwin pty: a named
+// pipe carrying raw VT bytes, not a console. Console input APIs fail on it
+// (`ReadConsoleInputW`/`SetConsoleMode` → ERROR_INVALID_FUNCTION), which used
+// to kill the client with "psmux: Incorrect function". This reader consumes
+// the pipe directly with `ReadFile` and feeds the same `VtParser` the SSH
+// path uses, so keys, mouse, paste, and focus events all decode identically.
+//
+// `ssh -T windows-host psmux attach` also gives psmux anonymous stdin/stdout
+// pipes instead of a ConPTY. This is the reliable Win10 mouse path: ConPTY is
+// absent, so DECSET mouse registration reaches the client terminal and its SGR
+// reports reach this parser byte-for-byte. The SSH environment distinguishes
+// that interactive pipe from an unrelated redirected local stdin.
+
+/// True when stdin is a raw VT pipe supplied by Cygwin/MSYS or by an SSH
+/// session with remote PTY allocation disabled (`ssh -T`). The NT pipe name
+/// identifies Cygwin/MSYS; anonymous SSH pipes are selected only when SSH
+/// environment variables are present. `PSMUX_PIPE_VT=1|0` forces the answer.
+#[cfg(windows)]
+pub fn stdin_is_vt_pipe() -> bool {
+    match std::env::var("PSMUX_PIPE_VT").ok().as_deref() {
+        Some("1") => return true,
+        Some("0") => return false,
+        _ => {}
+    }
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(n: u32) -> *mut c_void;
+        fn GetFileType(h: *mut c_void) -> u32;
+        fn GetFileInformationByHandleEx(
+            h: *mut c_void,
+            class: u32,
+            info: *mut c_void,
+            size: u32,
+        ) -> i32;
+    }
+    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+    const FILE_TYPE_PIPE: u32 = 3;
+    const FILE_NAME_INFO: u32 = 2;
+    unsafe {
+        let h = GetStdHandle(STD_INPUT_HANDLE);
+        if h.is_null() || h == (-1isize) as *mut c_void {
+            return false;
+        }
+        if GetFileType(h) != FILE_TYPE_PIPE {
+            return false;
+        }
+        if is_ssh_session() {
+            return true;
+        }
+        // FILE_NAME_INFO: u32 byte length followed by the UTF-16 name.
+        let mut buf = [0u8; 1024];
+        if GetFileInformationByHandleEx(h, FILE_NAME_INFO, buf.as_mut_ptr() as *mut c_void, buf.len() as u32) == 0 {
+            return false;
+        }
+        let byte_len = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        let units = (byte_len / 2).min((buf.len() - 4) / 2);
+        let name_utf16: Vec<u16> = buf[4..4 + units * 2]
+            .chunks_exact(2)
+            .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+            .collect();
+        let name = String::from_utf16_lossy(&name_utf16).to_ascii_lowercase();
+        (name.contains("msys-") || name.contains("cygwin-")) && name.contains("-pty")
+    }
+}
+
+#[cfg(not(windows))]
+pub fn stdin_is_vt_pipe() -> bool {
+    false
+}
+
+/// Marks the client as running in raw VT pipe mode so other client
+/// code — the periodic size query in the render loop — can key off it.
+static PIPE_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn pipe_mode_active() -> bool {
+    PIPE_MODE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Write raw bytes straight to the stdout pipe, bypassing the TUI writer.
+/// Used for out-of-band queries (XTWINOPS size, DECSET mouse) in pipe mode.
+/// Called only from the client render thread, so writes never interleave
+/// with a frame flush.
+#[cfg(windows)]
+pub fn pipe_stdout_write(bytes: &[u8]) {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(n: u32) -> *mut c_void;
+        fn WriteFile(
+            h: *mut c_void,
+            buf: *const u8,
+            len: u32,
+            written: *mut u32,
+            ovl: *mut c_void,
+        ) -> i32;
+    }
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    unsafe {
+        let h = GetStdHandle(STD_OUTPUT_HANDLE);
+        if h.is_null() || h == (-1isize) as *mut c_void {
+            return;
+        }
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let chunk_len = (bytes.len() - offset).min(u32::MAX as usize) as u32;
+            let mut written: u32 = 0;
+            let ok = WriteFile(
+                h,
+                bytes.as_ptr().add(offset),
+                chunk_len,
+                &mut written,
+                std::ptr::null_mut(),
+            );
+            if ok == 0 || written == 0 {
+                break;
+            }
+            offset += written as usize;
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn pipe_stdout_write(_bytes: &[u8]) {}
+
+/// Ask the terminal for its text-area size (XTWINOPS `CSI 18 t`). The reply
+/// (`CSI 8 ; rows ; cols t`) arrives on stdin and is handled by the VT
+/// parser, which updates the backend size override and emits a Resize event.
+pub fn request_pipe_terminal_size() {
+    pipe_stdout_write(b"\x1b[18t");
+}
+
+/// Enable the VT modes psmux needs from a pipe-mode terminal: SGR mouse
+/// reporting, focus events, and bracketed paste. The pipe connects directly
+/// to mintty or the SSH channel (no ConPTY in the path), so the issue #457
+/// build gating that applies to SSH-over-ConPTY does not apply here.
+pub fn pipe_send_modes_enable() {
+    pipe_stdout_write(b"\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?1004h\x1b[?2004h");
+}
+
+/// Spawn the pipe-mode VT reader: raw `ReadFile` on the stdin pipe, streamed
+/// through incremental UTF-8 decoding into the shared [`VtParser`]. Size
+/// reports (`CSI 8;r;c t`) additionally update the pipe size override before
+/// the Resize event is forwarded, so the next `terminal.autoresize()` sees
+/// the new dimensions.
+#[cfg(windows)]
+fn start_pipe_reader() -> io::Result<std::sync::mpsc::Receiver<Event>> {
+    use std::ffi::c_void;
+    use std::sync::mpsc;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(n: u32) -> *mut c_void;
+        fn ReadFile(h: *mut c_void, buf: *mut u8, len: u32, read: *mut u32, ovl: *mut c_void) -> i32;
+        // *mut u8 buffer to match the PeekNamedPipe declarations in main.rs
+        // (clashing_extern_declarations).
+        fn PeekNamedPipe(
+            h: *mut c_void,
+            buf: *mut u8,
+            len: u32,
+            read: *mut u32,
+            avail: *mut u32,
+            left: *mut u32,
+        ) -> i32;
+    }
+    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) } as isize;
+    if handle == 0 || handle == -1 {
+        return Err(io::Error::new(io::ErrorKind::Other, "GetStdHandle(STDIN) failed"));
+    }
+
+    PIPE_MODE.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (tx, rx) = mpsc::sync_channel::<Event>(1024);
+    ssh_debug_log("pipe reader starting (raw VT pipe mode)");
+
+    std::thread::spawn(move || {
+        let handle = handle as *mut c_void;
+        let mut parser = VtParser::new();
+        let mut pending = Vec::<u8>::new(); // incomplete UTF-8 tail
+        let mut buf = [0u8; 4096];
+        let mut emit = |evt: Event| {
+            if let Event::Resize(cols, rows) = evt {
+                crate::platform::set_pipe_term_size(cols, rows);
+            }
+            if ssh_verbose() {
+                ssh_debug_log(&format!("pipe event: {:?}", evt));
+            }
+            let _ = tx.try_send(evt);
+        };
+        let mut esc_since: Option<std::time::Instant> = None;
+        loop {
+            // Blocking ReadFile is the primary wait — PeekNamedPipe polling
+            // proved unreliable on MSYS pty pipes (it reported no data after
+            // the first read even as bytes queued, wedging all input). Peek
+            // is used only transiently, while the parser holds state that
+            // must be able to time out: a pending lone ESC (a real Escape
+            // keypress) or an open bracketed paste missing its terminator.
+            if parser.has_pending_escape() || parser.is_in_paste() {
+                let mut avail: u32 = 0;
+                let peek_ok = unsafe {
+                    PeekNamedPipe(handle, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut avail, std::ptr::null_mut())
+                };
+                if peek_ok == 0 {
+                    ssh_debug_log(&format!("pipe reader: PeekNamedPipe failed ({}), exiting", io::Error::last_os_error()));
+                    break;
+                }
+                if avail == 0 {
+                    if parser.has_pending_escape() {
+                        let since = esc_since.get_or_insert_with(std::time::Instant::now);
+                        if since.elapsed().as_millis() >= 50 {
+                            parser.flush_escape(&mut emit);
+                            esc_since = None;
+                        }
+                    }
+                    parser.flush_stale_paste(&mut emit);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+            }
+            esc_since = None;
+            let mut read: u32 = 0;
+            let ok = unsafe { ReadFile(handle, buf.as_mut_ptr(), buf.len() as u32, &mut read, std::ptr::null_mut()) };
+            if ok == 0 || read == 0 {
+                ssh_debug_log(&format!("pipe reader: ReadFile ended (ok={} read={}), exiting", ok, read));
+                break;
+            }
+            if ssh_verbose() {
+                ssh_debug_log(&format!("pipe reader: {} bytes: {:?}", read, String::from_utf8_lossy(&buf[..read.min(64) as usize])));
+            }
+            pending.extend_from_slice(&buf[..read as usize]);
+            // Decode as much complete UTF-8 as possible; keep the tail.
+            let consumed = match std::str::from_utf8(&pending) {
+                Ok(s) => {
+                    for ch in s.chars() {
+                        parser.feed(ch, &mut emit);
+                    }
+                    pending.len()
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        let s = unsafe { std::str::from_utf8_unchecked(&pending[..valid]) };
+                        for ch in s.chars() {
+                            parser.feed(ch, &mut emit);
+                        }
+                    }
+                    match e.error_len() {
+                        // Genuinely invalid bytes: skip them.
+                        Some(bad) => valid + bad,
+                        // Incomplete sequence: wait for more bytes.
+                        None => valid,
+                    }
+                }
+            };
+            pending.drain(..consumed);
+        }
+    });
+
+    Ok(rx)
+}
+
+impl InputSource {
+    /// Input source for a client attached over a Cygwin/MSYS pty (issue #474)
+    /// or an SSH channel without a remote PTY: VT byte stream from stdin.
+    /// Falls back to crossterm if the reader cannot start.
+    pub fn new_pipe() -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            match start_pipe_reader() {
+                Ok(rx) => Ok(InputSource::Ssh { rx }),
+                Err(e) => {
+                    ssh_debug_log(&format!("pipe VT input init failed: {}; falling back to crossterm", e));
+                    Ok(InputSource::crossterm())
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(InputSource::crossterm())
+        }
+    }
+}
