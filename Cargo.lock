@@ -1362,7 +1362,7 @@ dependencies = [
 
 [[package]]
 name = "psmux"
-version = "3.3.8"
+version = "3.3.8-reliability.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
